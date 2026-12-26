@@ -13,6 +13,9 @@ on:
 permissions:
   contents: write
 
+env:
+  BLOOD_VERSION: "0.0.23"
+
 jobs:
   build-windows:
     name: Build Windows x64
@@ -23,8 +26,12 @@ jobs:
       - name: Install Blood toolchain
         shell: pwsh
         run: |
-          irm https://raw.githubusercontent.com/anomalyco/blood/main/install.ps1 | iex
-          "$HOME\.blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          $zip = Join-Path $env:RUNNER_TEMP "blood.zip"
+          $dst = Join-Path $env:RUNNER_TEMP "blood-dist"
+          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/blood-$env:BLOOD_VERSION-windows-x86_64.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dst -Force
+          $exe = Get-ChildItem -Path $dst -Recurse -Filter "blood.exe" | Select-Object -First 1
+          $exe.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Append
 
       - name: Build Thocky Windows GUI & Daemon
         shell: pwsh
@@ -57,8 +64,11 @@ jobs:
       - name: Install Blood toolchain
         shell: bash
         run: |
-          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/main/install.sh | sh
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          mkdir -p "$HOME/.blood-dist"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" \
+            | tar -xz -C "$HOME/.blood-dist"
+          BIN_DIR="$(dirname "$(find "$HOME/.blood-dist" -type f -name blood | head -n 1)")"
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
 
       - name: Build Thocky Linux Daemon (and GUI when pkg/ui Linux links)
         shell: bash
