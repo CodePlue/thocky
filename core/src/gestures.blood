@@ -352,9 +352,14 @@ pub fn RecordingExecutor.new() -> RecordingExecutor {
 /// - `Ydotool`: forces external `ydotool` CLI fallback (Linux).
 /// - `Recording`: deterministic recording fake for unit tests.
 pub enum ActionExecutor {
-    Auto { pub uinput: Option<UinputDevice>, pub uinput_tried: bool, pub ydotool_socket: Option<str> }
-    Ydotool { pub socket: Option<str> }
-    Recording { pub rec: RecordingExecutor }
+    Auto {
+        pub uinput: Option<UinputDevice>
+        pub uinput_tried: bool
+        pub ydotool_socket: Option<str>
+        pub held_keys: Set<u16>
+    }
+    Ydotool { pub socket: Option<str>, pub held_keys: Set<u16> }
+    Recording { pub rec: RecordingExecutor, pub held_keys: Set<u16> }
 }
 
 pub fn ActionExecutor.auto(move ydotool_socket: Option<str>) -> ActionExecutor {
@@ -362,17 +367,102 @@ pub fn ActionExecutor.auto(move ydotool_socket: Option<str>) -> ActionExecutor {
         uinput: .None
         uinput_tried: false
         ydotool_socket: move ydotool_socket
+        held_keys: Set.new()
+    }
+}
+
+pub fn ActionExecutor.recording(move rec: RecordingExecutor) -> ActionExecutor {
+    ActionExecutor.Recording {
+        rec: move rec
+        held_keys: Set.new()
+    }
+}
+
+pub fn ActionExecutor.held_count(exec: ActionExecutor) -> u64 {
+    match exec {
+        .Auto { held_keys, .. } => held_keys.len()
+        .Ydotool { held_keys, .. } => held_keys.len()
+        .Recording { held_keys, .. } => held_keys.len()
+    }
+}
+
+priv fn ActionExecutor.track_key_down(mut exec: ActionExecutor, ev: u16) {
+    let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None, held_keys: Set.new() })
+    match move cur {
+        .Auto { uinput, uinput_tried, ydotool_socket, held_keys } => {
+            let _ = held_keys.insert(ev)
+            exec = .Auto { uinput: move uinput, uinput_tried, ydotool_socket: move ydotool_socket, held_keys: move held_keys }
+        }
+        .Ydotool { socket, held_keys } => {
+            let _ = held_keys.insert(ev)
+            exec = .Ydotool { socket: move socket, held_keys: move held_keys }
+        }
+        .Recording { rec, held_keys } => {
+            let _ = held_keys.insert(ev)
+            exec = .Recording { rec: move rec, held_keys: move held_keys }
+        }
+    }
+}
+
+priv fn ActionExecutor.track_key_up(mut exec: ActionExecutor, ev: u16) {
+    let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None, held_keys: Set.new() })
+    match move cur {
+        .Auto { uinput, uinput_tried, ydotool_socket, held_keys } => {
+            let _ = held_keys.remove(ev)
+            exec = .Auto { uinput: move uinput, uinput_tried, ydotool_socket: move ydotool_socket, held_keys: move held_keys }
+        }
+        .Ydotool { socket, held_keys } => {
+            let _ = held_keys.remove(ev)
+            exec = .Ydotool { socket: move socket, held_keys: move held_keys }
+        }
+        .Recording { rec, held_keys } => {
+            let _ = held_keys.remove(ev)
+            exec = .Recording { rec: move rec, held_keys: move held_keys }
+        }
+    }
+}
+
+priv fn ActionExecutor.drain_held_keys(mut exec: ActionExecutor) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None, held_keys: Set.new() })
+    match move cur {
+        .Auto { uinput, uinput_tried, ydotool_socket, held_keys } => {
+            held_keys.for_each { k => out.push(k) }
+            exec = .Auto { uinput: move uinput, uinput_tried, ydotool_socket: move ydotool_socket, held_keys: Set.new() }
+        }
+        .Ydotool { socket, held_keys } => {
+            held_keys.for_each { k => out.push(k) }
+            exec = .Ydotool { socket: move socket, held_keys: Set.new() }
+        }
+        .Recording { rec, held_keys } => {
+            held_keys.for_each { k => out.push(k) }
+            exec = .Recording { rec: move rec, held_keys: Set.new() }
+        }
+    }
+    out
+}
+
+/// Unconditionally release every synthetic evdev key currently tracked as held down.
+pub fn ActionExecutor.release_all_held(
+    mut exec: ActionExecutor,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, PlatformNative } {
+    let keys = exec.drain_held_keys()
+    for ev in keys {
+        let _ = try { exec.send_key_up_raw(ev)? } catch { _ => {} }
     }
 }
 
 pub fn ActionExecutor.close(mut exec: ActionExecutor) needs { PlatformNative } {
-    let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None })
+    let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None, held_keys: Set.new() })
     match move cur {
-        .Auto { uinput, ydotool_socket, .. } => {
+        .Auto { uinput, ydotool_socket, held_keys, .. } => {
             if uinput is .Some(dev) {
+                held_keys.for_each { ev =>
+                    let _ = try { dev.key_up(ev)? } catch { _ => {} }
+                }
                 dev.close()
             }
-            exec = .Auto { uinput: .None, uinput_tried: false, ydotool_socket: move ydotool_socket }
+            exec = .Auto { uinput: .None, uinput_tried: false, ydotool_socket: move ydotool_socket, held_keys: Set.new() }
         }
         other => {
             exec = move other
@@ -452,15 +542,15 @@ priv fn spawn_ydotool(
 priv fn ActionExecutor.ensure_uinput(
     mut exec: ActionExecutor,
 ) -> bool needs { PlatformNative } {
-    let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None })
+    let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None, held_keys: Set.new() })
     match move cur {
-        .Auto { uinput, uinput_tried, ydotool_socket } => {
+        .Auto { uinput, uinput_tried, ydotool_socket, held_keys } => {
             if uinput.is_some() {
-                exec = .Auto { uinput: move uinput, uinput_tried: true, ydotool_socket: move ydotool_socket }
+                exec = .Auto { uinput: move uinput, uinput_tried: true, ydotool_socket: move ydotool_socket, held_keys: move held_keys }
                 return true
             }
             if uinput_tried {
-                exec = .Auto { uinput: .None, uinput_tried: true, ydotool_socket: move ydotool_socket }
+                exec = .Auto { uinput: .None, uinput_tried: true, ydotool_socket: move ydotool_socket, held_keys: move held_keys }
                 return false
             }
             let opened = try {
@@ -469,7 +559,7 @@ priv fn ActionExecutor.ensure_uinput(
                 DeviceIoError.UnsupportedPlatform { .. } | DeviceIoError.Io { .. } => Option<UinputDevice>.None
             }
             let ok = opened.is_some()
-            exec = .Auto { uinput: move opened, uinput_tried: true, ydotool_socket: move ydotool_socket }
+            exec = .Auto { uinput: move opened, uinput_tried: true, ydotool_socket: move ydotool_socket, held_keys: move held_keys }
             ok
         }
         other => {
@@ -483,14 +573,14 @@ pub fn ActionExecutor.run_ydotool(
     mut exec: ActionExecutor,
     args: Vec<str>,
 ) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { GestureExecError } {
-    let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None })
+    let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None, held_keys: Set.new() })
     match move cur {
-        .Auto { uinput, uinput_tried, ydotool_socket } => {
+        .Auto { uinput, uinput_tried, ydotool_socket, held_keys } => {
             let sock_copy = match ydotool_socket {
                 .Some(s) => Option<str>.Some(s.clone())
                 .None => Option<str>.None
             }
-            exec = .Auto { uinput: move uinput, uinput_tried, ydotool_socket: move ydotool_socket }
+            exec = .Auto { uinput: move uinput, uinput_tried, ydotool_socket: move ydotool_socket, held_keys: move held_keys }
             if std.os.windows() {
                 fail GestureExecError.Executor {
                     operation: "Win32.SendInput"
@@ -499,15 +589,15 @@ pub fn ActionExecutor.run_ydotool(
             }
             spawn_ydotool(sock_copy, args)?
         }
-        .Ydotool { socket } => {
+        .Ydotool { socket, held_keys } => {
             let sock_copy = match socket {
                 .Some(s) => Option<str>.Some(s.clone())
                 .None => Option<str>.None
             }
-            exec = .Ydotool { socket: move socket }
+            exec = .Ydotool { socket: move socket, held_keys: move held_keys }
             spawn_ydotool(sock_copy, args)?
         }
-        .Recording { rec } => {
+        .Recording { rec, held_keys } => {
             let r = rec
             r.call_count += 1
             let current = r.call_count
@@ -516,7 +606,7 @@ pub fn ActionExecutor.run_ydotool(
                 .Some(n) => n == current
                 .None => false
             }
-            exec = .Recording { rec: move r }
+            exec = .Recording { rec: move r, held_keys: move held_keys }
             if should_fail {
                 fail GestureExecError.Executor {
                     operation: "RecordingExecutor.run"
@@ -532,17 +622,18 @@ pub fn ActionExecutor.send_key_down(
     ev: u16,
 ) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, PlatformNative } fails { GestureExecError } {
     if exec.ensure_uinput() {
-        let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None })
+        let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None, held_keys: Set.new() })
         match move cur {
-            .Auto { uinput, uinput_tried, ydotool_socket } => {
+            .Auto { uinput, uinput_tried, ydotool_socket, held_keys } => {
                 let err_opt: Option<DeviceIoError> = match uinput {
                     .Some(dev) => {
                         let r = try { dev.key_down(ev)?; Option<DeviceIoError>.None } catch { e => Option<DeviceIoError>.Some(move e) }
-                        exec = .Auto { uinput: .Some(move dev), uinput_tried, ydotool_socket: move ydotool_socket }
+                        if r.is_none() { let _ = held_keys.insert(ev) }
+                        exec = .Auto { uinput: .Some(move dev), uinput_tried, ydotool_socket: move ydotool_socket, held_keys: move held_keys }
                         r
                     }
                     .None => {
-                        exec = .Auto { uinput: .None, uinput_tried, ydotool_socket: move ydotool_socket }
+                        exec = .Auto { uinput: .None, uinput_tried, ydotool_socket: move ydotool_socket, held_keys: move held_keys }
                         .None
                     }
                 }
@@ -555,24 +646,25 @@ pub fn ActionExecutor.send_key_down(
         }
     }
     exec.run_ydotool(["key", "${ev}:1"])?
+    exec.track_key_down(ev)
 }
 
-pub fn ActionExecutor.send_key_up(
+priv fn ActionExecutor.send_key_up_raw(
     mut exec: ActionExecutor,
     ev: u16,
 ) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, PlatformNative } fails { GestureExecError } {
     if exec.ensure_uinput() {
-        let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None })
+        let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None, held_keys: Set.new() })
         match move cur {
-            .Auto { uinput, uinput_tried, ydotool_socket } => {
+            .Auto { uinput, uinput_tried, ydotool_socket, held_keys } => {
                 let err_opt: Option<DeviceIoError> = match uinput {
                     .Some(dev) => {
                         let r = try { dev.key_up(ev)?; Option<DeviceIoError>.None } catch { e => Option<DeviceIoError>.Some(move e) }
-                        exec = .Auto { uinput: .Some(move dev), uinput_tried, ydotool_socket: move ydotool_socket }
+                        exec = .Auto { uinput: .Some(move dev), uinput_tried, ydotool_socket: move ydotool_socket, held_keys: move held_keys }
                         r
                     }
                     .None => {
-                        exec = .Auto { uinput: .None, uinput_tried, ydotool_socket: move ydotool_socket }
+                        exec = .Auto { uinput: .None, uinput_tried, ydotool_socket: move ydotool_socket, held_keys: move held_keys }
                         .None
                     }
                 }
@@ -587,22 +679,30 @@ pub fn ActionExecutor.send_key_up(
     exec.run_ydotool(["key", "${ev}:0"])?
 }
 
+pub fn ActionExecutor.send_key_up(
+    mut exec: ActionExecutor,
+    ev: u16,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, PlatformNative } fails { GestureExecError } {
+    exec.track_key_up(ev)
+    exec.send_key_up_raw(ev)?
+}
+
 pub fn ActionExecutor.send_key_tap(
     mut exec: ActionExecutor,
     ev: u16,
 ) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, PlatformNative } fails { GestureExecError } {
     if exec.ensure_uinput() {
-        let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None })
+        let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None, held_keys: Set.new() })
         match move cur {
-            .Auto { uinput, uinput_tried, ydotool_socket } => {
+            .Auto { uinput, uinput_tried, ydotool_socket, held_keys } => {
                 let err_opt: Option<DeviceIoError> = match uinput {
                     .Some(dev) => {
                         let r = try { dev.key_tap(ev)?; Option<DeviceIoError>.None } catch { e => Option<DeviceIoError>.Some(move e) }
-                        exec = .Auto { uinput: .Some(move dev), uinput_tried, ydotool_socket: move ydotool_socket }
+                        exec = .Auto { uinput: .Some(move dev), uinput_tried, ydotool_socket: move ydotool_socket, held_keys: move held_keys }
                         r
                     }
                     .None => {
-                        exec = .Auto { uinput: .None, uinput_tried, ydotool_socket: move ydotool_socket }
+                        exec = .Auto { uinput: .None, uinput_tried, ydotool_socket: move ydotool_socket, held_keys: move held_keys }
                         .None
                     }
                 }
@@ -658,17 +758,17 @@ pub fn ActionExecutor.send_mouse_click(
             0xC4u8 => BTN_EXTRA
             _ => BTN_LEFT
         }
-        let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None })
+        let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None, held_keys: Set.new() })
         match move cur {
-            .Auto { uinput, uinput_tried, ydotool_socket } => {
+            .Auto { uinput, uinput_tried, ydotool_socket, held_keys } => {
                 let err_opt: Option<DeviceIoError> = match uinput {
                     .Some(dev) => {
                         let r = try { dev.mouse_click(btn)?; Option<DeviceIoError>.None } catch { e => Option<DeviceIoError>.Some(move e) }
-                        exec = .Auto { uinput: .Some(move dev), uinput_tried, ydotool_socket: move ydotool_socket }
+                        exec = .Auto { uinput: .Some(move dev), uinput_tried, ydotool_socket: move ydotool_socket, held_keys: move held_keys }
                         r
                     }
                     .None => {
-                        exec = .Auto { uinput: .None, uinput_tried, ydotool_socket: move ydotool_socket }
+                        exec = .Auto { uinput: .None, uinput_tried, ydotool_socket: move ydotool_socket, held_keys: move held_keys }
                         .None
                     }
                 }
@@ -692,17 +792,17 @@ pub fn ActionExecutor.send_mouse_move(
         return
     }
     if exec.ensure_uinput() {
-        let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None })
+        let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None, held_keys: Set.new() })
         match move cur {
-            .Auto { uinput, uinput_tried, ydotool_socket } => {
+            .Auto { uinput, uinput_tried, ydotool_socket, held_keys } => {
                 let err_opt: Option<DeviceIoError> = match uinput {
                     .Some(dev) => {
                         let r = try { dev.mouse_move(dx, dy, 0)?; Option<DeviceIoError>.None } catch { e => Option<DeviceIoError>.Some(move e) }
-                        exec = .Auto { uinput: .Some(move dev), uinput_tried, ydotool_socket: move ydotool_socket }
+                        exec = .Auto { uinput: .Some(move dev), uinput_tried, ydotool_socket: move ydotool_socket, held_keys: move held_keys }
                         r
                     }
                     .None => {
-                        exec = .Auto { uinput: .None, uinput_tried, ydotool_socket: move ydotool_socket }
+                        exec = .Auto { uinput: .None, uinput_tried, ydotool_socket: move ydotool_socket, held_keys: move held_keys }
                         .None
                     }
                 }
@@ -722,17 +822,17 @@ pub fn ActionExecutor.send_mouse_wheel(
     wheel: i32,
 ) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, PlatformNative } fails { GestureExecError } {
     if exec.ensure_uinput() {
-        let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None })
+        let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None, held_keys: Set.new() })
         match move cur {
-            .Auto { uinput, uinput_tried, ydotool_socket } => {
+            .Auto { uinput, uinput_tried, ydotool_socket, held_keys } => {
                 let err_opt: Option<DeviceIoError> = match uinput {
                     .Some(dev) => {
                         let r = try { dev.mouse_move(0, 0, wheel)?; Option<DeviceIoError>.None } catch { e => Option<DeviceIoError>.Some(move e) }
-                        exec = .Auto { uinput: .Some(move dev), uinput_tried, ydotool_socket: move ydotool_socket }
+                        exec = .Auto { uinput: .Some(move dev), uinput_tried, ydotool_socket: move ydotool_socket, held_keys: move held_keys }
                         r
                     }
                     .None => {
-                        exec = .Auto { uinput: .None, uinput_tried, ydotool_socket: move ydotool_socket }
+                        exec = .Auto { uinput: .None, uinput_tried, ydotool_socket: move ydotool_socket, held_keys: move held_keys }
                         .None
                     }
                 }
@@ -755,9 +855,9 @@ pub fn ActionExecutor.send_type_text(
         return
     }
     if exec.ensure_uinput() {
-        let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None })
+        let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None, held_keys: Set.new() })
         match move cur {
-            .Auto { uinput, uinput_tried, ydotool_socket } => {
+            .Auto { uinput, uinput_tried, ydotool_socket, held_keys } => {
                 let (typed_ok, err_opt): (bool, Option<DeviceIoError>) = match uinput {
                     .Some(dev) => {
                         let r = try {
@@ -765,11 +865,11 @@ pub fn ActionExecutor.send_type_text(
                         } catch {
                             e => (false, Option<DeviceIoError>.Some(move e))
                         }
-                        exec = .Auto { uinput: .Some(move dev), uinput_tried, ydotool_socket: move ydotool_socket }
+                        exec = .Auto { uinput: .Some(move dev), uinput_tried, ydotool_socket: move ydotool_socket, held_keys: move held_keys }
                         r
                     }
                     .None => {
-                        exec = .Auto { uinput: .None, uinput_tried, ydotool_socket: move ydotool_socket }
+                        exec = .Auto { uinput: .None, uinput_tried, ydotool_socket: move ydotool_socket, held_keys: move held_keys }
                         (false, .None)
                     }
                 }
@@ -787,20 +887,20 @@ pub fn ActionExecutor.send_type_text(
 }
 
 pub fn ActionExecutor.sleep_ms(mut exec: ActionExecutor, ms: u64) needs { std.sys.Clock } {
-    let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None })
+    let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None, held_keys: Set.new() })
     match move cur {
-        .Auto { uinput, uinput_tried, ydotool_socket } => {
-            exec = .Auto { uinput: move uinput, uinput_tried, ydotool_socket: move ydotool_socket }
+        .Auto { uinput, uinput_tried, ydotool_socket, held_keys } => {
+            exec = .Auto { uinput: move uinput, uinput_tried, ydotool_socket: move ydotool_socket, held_keys: move held_keys }
             std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
         }
-        .Ydotool { socket } => {
-            exec = .Ydotool { socket: move socket }
+        .Ydotool { socket, held_keys } => {
+            exec = .Ydotool { socket: move socket, held_keys: move held_keys }
             std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
         }
-        .Recording { rec } => {
+        .Recording { rec, held_keys } => {
             let r = rec
             r.sleeps_ms.push(ms)
-            exec = .Recording { rec: move r }
+            exec = .Recording { rec: move r, held_keys: move held_keys }
         }
     }
 }

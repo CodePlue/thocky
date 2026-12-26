@@ -89,8 +89,23 @@ int32_t thocky_daemon_stop(void);
 int32_t thocky_register_uninstall(const uint8_t *exe_utf8, size_t exe_len, const uint8_t *ver_utf8, size_t ver_len);
 int32_t thocky_unregister_uninstall(void);
 
-// Clean up any leftover `<exe>.old` binary from a prior Windows self-update (no-op on Unix).
+// Clean up any leftover `<exe>.old` binary from a prior self-update.
 void thocky_cleanup_old_binary(void);
+
+// Restore `<exe>.old` back to `<exe>` (for `--rollback`). Returns 0 on success, -1 on error.
+int32_t thocky_rollback_binary(void);
+
+// Single-instance GUI lock so launching twice never opens two competing HID sessions.
+// Returns 1 if acquired, 0 if another Thocky GUI instance is already running.
+int32_t thocky_gui_acquire_lock(void);
+void    thocky_gui_release_lock(void);
+
+// Best-effort foreground window process/app name for optional per-app layer auto-switching.
+int64_t thocky_active_window_app(uint8_t *out_buf, size_t out_cap);
+
+// Decompress XZ (LZMA2) or raw LZMA1 payload (used for Vial GET_DEFINITION).
+// Returns decompressed byte count >= 0, or -1 on error.
+int64_t thocky_lzma_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap);
 
 // Zero-dependency HTTPS client + SHA-256 + atomic self-update for 1-click GitHub Releases updates.
 // Only `https://` URLs are permitted.
@@ -98,6 +113,16 @@ int64_t thocky_http_get(const uint8_t *url, size_t url_len, uint8_t *out_buf, si
 int32_t thocky_http_download_file(const uint8_t *url, size_t url_len, const uint8_t *dest, size_t dest_len);
 int32_t thocky_file_sha256(const uint8_t *path, size_t path_len, uint8_t *out_hex, size_t out_cap);
 int32_t thocky_apply_self_update(const uint8_t *staged_path, size_t staged_len, int32_t relaunch_gui);
+
+// Non-blocking background HTTPS workers so GUI update checks & downloads never freeze the UI thread.
+// Poll return values:
+//   get_poll: -2 = still running, -1 = failed, >= 0 = bytes written to out_buf (task freed)
+//   dl_poll:  -2 = still running, -1 = failed,  0 = complete (task freed)
+int64_t thocky_http_get_async_start(const uint8_t *url, size_t url_len, size_t max_bytes);
+int64_t thocky_http_get_async_poll(int64_t task, uint8_t *out_buf, size_t out_cap);
+void    thocky_http_get_async_cancel(int64_t task);
+int64_t thocky_http_dl_async_start(const uint8_t *url, size_t url_len, const uint8_t *dest, size_t dest_len);
+int32_t thocky_http_dl_async_poll(int64_t task);
 
 // Offline USB HID keyboard/wheel monitor (Linux evdev /dev/input/by-id/*; Windows Raw Input).
 // thocky_evdev_enumerate writes tab-separated lines:

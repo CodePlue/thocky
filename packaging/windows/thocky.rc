@@ -3,8 +3,8 @@
 1 ICON "../../assets/icons/thocky.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,3,0,0
- PRODUCTVERSION 0,3,0,0
+ FILEVERSION 0,4,0,0
+ PRODUCTVERSION 0,4,0,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -17,12 +17,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "Thocky Contributors"
             VALUE "FileDescription",  "Thocky - Modern, ergonomic native VIA & Vial studio"
-            VALUE "FileVersion",      "0.3.0.0"
+            VALUE "FileVersion",      "0.4.0.0"
             VALUE "InternalName",     "thocky"
             VALUE "LegalCopyright",   "MIT License"
             VALUE "OriginalFilename", "thocky.exe"
             VALUE "ProductName",      "Thocky"
-            VALUE "ProductVersion",   "0.3.0"
+            VALUE "ProductVersion",   "0.4.0"
         END
     END
     BLOCK "VarFileInfo"

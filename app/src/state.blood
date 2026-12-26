@@ -172,6 +172,17 @@ pub enum Msg {
     CopyDebugReport
     CheckForUpdates
     InstallUpdate
+    ConfirmLayoutMismatch
+    SetViaLayoutPath { pub text: str }
+    ImportViaLayout
+    RestoreInitialBackup
+    StartVialUnlock
+    AdjustRgbBrightness { pub delta: i32 }
+    AdjustRgbEffect { pub delta: i32 }
+    SetNewAppRuleApp { pub text: str }
+    SetNewAppRuleLayer { pub text: str }
+    AddAppLayerRule
+    RemoveAppLayerRule { pub idx: u64 }
     OpenDevices
     CloseDevices
     RescanDevices
@@ -254,13 +265,34 @@ pub struct AppState {
     // Clipboard side-effect request consumed by main loop
     pub pending_clipboard: Option<str>
 
-    // One-click GitHub Releases auto-updater state
+    // One-click non-blocking auto-updater state
     pub available_update: Option<thocky_core.ReleaseInfo>
     pub update_status_text: str
     pub update_in_progress: bool
     pub startup_update_checked: bool
     pub startup_tick_count: u64
+    pub old_binary_cleaned: bool
     pub should_exit_for_update: bool
+    pub install_hint: Option<str>
+    pub async_check_task: i64
+    pub async_check_stage: u8 // 0=idle, 1=latest.json, 2=github api
+    pub async_dl_task: i64
+    pub async_dl_release: Option<thocky_core.ReleaseInfo>
+    pub async_dl_sha: Option<str>
+    pub async_dl_staged: str
+
+    // VIA/Vial full-keyboard layout, safety guard, unlock, combos, RGB & per-app rules
+    pub custom_physical_layout: Option<thocky_core.PhysicalLayout>
+    pub layout_mismatch_active: bool
+    pub layout_mismatch_confirmed: bool
+    pub via_layout_path_text: str
+    pub vial_unlock_status: thocky_core.VialUnlockStatus
+    pub vial_combos: Vec<thocky_core.VialComboEntry>
+    pub rgb_brightness: Option<u8>
+    pub rgb_effect: Option<u8>
+    pub new_app_rule_app: str
+    pub new_app_rule_layer: str
+    pub active_device_key: str
 
     // Hardware runtime & persistence
     pub hw: Option<thocky_core.HardwareController>
@@ -304,6 +336,10 @@ pub fn AppState.from_workspace(
     } else {
         ""
     }
+    let initial_custom_layout = match workspace.custom_layout_json {
+        .Some(j) => thocky_core.parse_via_layout_json(j)
+        .None => Option<thocky_core.PhysicalLayout>.None
+    }
     AppState {
         workspace: move workspace
         connection: .Offline
@@ -312,8 +348,8 @@ pub fn AppState.from_workspace(
         devices_modal_open: false
         packs_modal_open: false
         open_popup: .None
-        window_w: 1180.0
-        window_h: 820.0
+        window_w: 1120.0
+        window_h: 660.0
         active_gesture: .Tap
         action_mode: .Key
         active_macro_slot: 0
@@ -363,7 +399,26 @@ pub fn AppState.from_workspace(
         update_in_progress: false
         startup_update_checked: false
         startup_tick_count: 0
+        old_binary_cleaned: false
         should_exit_for_update: false
+        install_hint: .None
+        async_check_task: 0
+        async_check_stage: 0u8
+        async_dl_task: 0
+        async_dl_release: .None
+        async_dl_sha: .None
+        async_dl_staged: ""
+        custom_physical_layout: move initial_custom_layout
+        layout_mismatch_active: false
+        layout_mismatch_confirmed: false
+        via_layout_path_text: ""
+        vial_unlock_status: thocky_core.VialUnlockStatus.unlocked_default()
+        vial_combos: []
+        rgb_brightness: .None
+        rgb_effect: .None
+        new_app_rule_app: ""
+        new_app_rule_layer: "1"
+        active_device_key: ""
         hw: move hw
         pending_hw_cmds: []
         store: move store
@@ -377,7 +432,7 @@ pub fn AppState.with_runtime(
     config: thocky_core.AppConfig,
     logger: thocky_core.DiagnosticLogger,
     is_scene_run: bool,
-) -> AppState needs { std.sys.Fs, std.sys.Clock } {
+) -> AppState needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let store: Option<thocky_core.FileWorkspaceStore> = if is_scene_run {
         .None
     } else {
@@ -386,20 +441,17 @@ pub fn AppState.with_runtime(
             .None => .None
         }
     }
+    let startup_notice: Option<str> = .None
     let ws = match store {
         .Some(st) => {
-            let loaded = try {
-                Result<Option<thocky_core.WorkspaceState>, thocky_core.WorkspaceError>.Ok(st.load()?)
-            } catch {
-                err => Result<Option<thocky_core.WorkspaceState>, thocky_core.WorkspaceError>.Err(move err)
+            let (loaded, rec_note) = st.load_with_recovery()
+            if rec_note is .Some(rm) {
+                logger.log(rm)
+                startup_notice = .Some(move rm)
             }
             match move loaded {
-                .Ok(.Some(w)) => w
-                .Ok(.None) => thocky_core.WorkspaceState.default()
-                .Err(err) => {
-                    logger.log("failed loading persisted workspace (${err.describe()}) — using defaults")
-                    thocky_core.WorkspaceState.default()
-                }
+                .Some(w) => w
+                .None => thocky_core.WorkspaceState.default()
             }
         }
         .None => thocky_core.WorkspaceState.default()
@@ -419,6 +471,14 @@ pub fn AppState.with_runtime(
         udev,
     )
     if !is_scene_run {
+        let exe_path = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "" }
+        state.install_hint = thocky_core.install_channel_update_hint(exe_path)
+        if state.custom_physical_layout is .Some(pl) {
+            state.queue_hw(thocky_core.HwCommand.SetPhysicalLayout { layout: .Some(pl.clone()) })
+        }
+        if startup_notice is .Some(sn) {
+            state.push_toast(sn, .Info)
+        }
         state.queue_hw(thocky_core.HwCommand.ProbeSystemHealth)
         state.queue_hw(thocky_core.HwCommand.ScanAndAutoConnect { notify_if_locked: false })
     }
@@ -438,7 +498,11 @@ pub fn AppState.desired_poll_ms(s: AppState) -> i64 {
     }
 }
 
-pub fn AppState.shutdown(mut s: AppState) needs { thocky_core.PlatformNative } {
+pub fn AppState.shutdown(mut s: AppState) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, thocky_core.PlatformNative } {
+    if s.async_check_task > 0 {
+        thocky_core.PlatformNative.http_get_async_cancel(s.async_check_task)
+        s.async_check_task = 0
+    }
     let hw_opt = std.mem.take(mut s.hw)
     if hw_opt is .Some(ctrl) {
         ctrl.shutdown()
@@ -1026,6 +1090,12 @@ pub fn AppState.clear_entire_key(mut s: AppState) {
 }
 
 pub fn AppState.push_selected_target_to_hw(mut s: AppState) {
+    // Unrecognized board layout mismatch safety guard: block blind [row, col] writes
+    // until user imports a matching VIA/KLE JSON, gets Vial auto-layout, or confirms.
+    if s.connection.is_via_or_vial() && s.layout_mismatch_active && !s.layout_mismatch_confirmed {
+        s.push_toast("Read-only guard: unrecognized board layout — import VIA JSON or click Unlock Writes first.", .Warning)
+        return
+    }
     let target = s.workspace.selected_target
     let layer_idx = s.workspace.active_layer_idx
     let layout_id = s.workspace.layout_id.clone()
@@ -1339,13 +1409,39 @@ pub fn AppState.apply_hardware_event_at(
             s.system_health = move health
         }
         .ViaConnected { info, dump, notice } => {
-            // Auto-detect board layout from VID/PID/product name on connect
-            if thocky_core.suggest_layout_for_device(info.vid, info.pid, info.product_name) is .Some(det) {
+            // Save previous device profile before switching
+            if !s.active_device_key.is_empty() {
+                s.workspace.save_device_profile(s.active_device_key)
+            }
+            let dev_key = info.device_key()
+            s.active_device_key = dev_key.clone()
+            let _ = s.workspace.load_device_profile(dev_key)
+
+            // Auto-detect board layout from VID/PID/product name or Vial GET_DEFINITION
+            let suggested = thocky_core.suggest_layout_for_device(info.vid, info.pid, info.product_name)
+            if suggested is .Some(det) {
                 if det != s.workspace.layout_id {
-                    s.workspace.layout_id = det.clone()
-                    s.queue_hw(thocky_core.HwCommand.SetMatrixPollLayout { layout_id: move det })
+                    let det_owned = det.clone()
+                    s.workspace.layout_id = det_owned.clone()
+                    s.queue_hw(thocky_core.HwCommand.SetMatrixPollLayout { layout_id: move det_owned })
                 }
             }
+            if dump.definition_json is .Some(def_txt) {
+                let def_owned = def_txt.clone()
+                s.custom_physical_layout = thocky_core.parse_via_layout_json(def_owned)
+                s.workspace.custom_layout_json = .Some(move def_owned)
+            }
+            let recognized = suggested.is_some()
+                || s.custom_physical_layout.is_some()
+                || s.workspace.custom_layout_json.is_some()
+            s.layout_mismatch_active = !recognized
+            s.layout_mismatch_confirmed = false
+
+            s.vial_unlock_status = dump.unlock_status.clone()
+            s.vial_combos = dump.combos.clone()
+            s.rgb_brightness = dump.rgb_brightness
+            s.rgb_effect = dump.rgb_effect
+
             s.connection = .Via { info: move info }
             s.reconnecting = false
             s.devices_modal_open = false
@@ -1355,10 +1451,21 @@ pub fn AppState.apply_hardware_event_at(
             s.push_toast_timed(notice, .Success, mut cmds)
         }
         .ViaStateReloaded { dump, notice } => {
+            s.vial_unlock_status = dump.unlock_status.clone()
+            s.vial_combos = dump.combos.clone()
+            s.rgb_brightness = dump.rgb_brightness
+            s.rgb_effect = dump.rgb_effect
             s.save_status = .Saved
             s.in_flight_rollback = .None
             s.load_via_dump(move dump)
             s.push_toast_timed(notice, .Success, mut cmds)
+        }
+        .VialUnlockUpdated { status } => {
+            s.vial_unlock_status = move status
+        }
+        .RgbUpdated { brightness, effect } => {
+            if brightness is .Some(b) { s.rgb_brightness = .Some(b) }
+            if effect is .Some(e) { s.rgb_effect = .Some(e) }
         }
         .Disconnected { reconnecting, notice } => {
             s.pending_binding = .None
@@ -1367,6 +1474,12 @@ pub fn AppState.apply_hardware_event_at(
             s.in_flight_rollback = .None
             s.save_status = .Idle
             s.connection = .Offline
+            s.layout_mismatch_active = false
+            s.layout_mismatch_confirmed = false
+            s.vial_unlock_status = thocky_core.VialUnlockStatus.unlocked_default()
+            s.vial_combos = []
+            s.rgb_brightness = .None
+            s.rgb_effect = .None
             s.reconnecting = reconnecting
             s.pressed_keys = Set.new()
             s.encoder_pressed = false
@@ -2076,7 +2189,79 @@ pub fn update_ui(
     mut cmds: ui.Cmds<Msg>,
 ) -> bool {
     match move msg {
-        .Noop | .Tick | .ExportProfile | .ImportProfile | .InstallSystemdDaemon | .UnlockUdevPkexec | .CopyDebugReport | .SaveLegendSvg | .ToggleAutostart | .CheckForUpdates | .InstallUpdate => false
+        .Noop | .Tick | .ExportProfile | .ImportProfile | .ImportViaLayout | .RestoreInitialBackup | .InstallSystemdDaemon | .UnlockUdevPkexec | .CopyDebugReport | .SaveLegendSvg | .ToggleAutostart | .CheckForUpdates | .InstallUpdate => false
+        .ConfirmLayoutMismatch => {
+            s.layout_mismatch_confirmed = true
+            s.push_toast("Layout guard unlocked — writes enabled for this session.", .Info)
+            false
+        }
+        .SetViaLayoutPath { text } => {
+            s.via_layout_path_text = move text
+            false
+        }
+        .StartVialUnlock => {
+            s.queue_hw(thocky_core.HwCommand.StartVialUnlock)
+            s.push_toast("Hold the highlighted unlock keys on your board…", .Info)
+            false
+        }
+        .AdjustRgbBrightness { delta } => {
+            let cur = (s.rgb_brightness ?? 128u8).to_i32()
+            let next = cur + delta
+            let clamped = if next < 0 { 0u8 } else if next > 255 { 255u8 } else { next.to_u8() }
+            s.rgb_brightness = .Some(clamped)
+            s.queue_hw(thocky_core.HwCommand.SetRgbControl {
+                channel: thocky_core.CHANNEL_RGB_MATRIX
+                value_id: thocky_core.RGB_VAL_BRIGHTNESS
+                value: clamped
+            })
+            false
+        }
+        .AdjustRgbEffect { delta } => {
+            let cur = (s.rgb_effect ?? 0u8).to_i32()
+            let next = cur + delta
+            let clamped = if next < 0 { 0u8 } else if next > 45 { 45u8 } else { next.to_u8() }
+            s.rgb_effect = .Some(clamped)
+            s.queue_hw(thocky_core.HwCommand.SetRgbControl {
+                channel: thocky_core.CHANNEL_RGB_MATRIX
+                value_id: thocky_core.RGB_VAL_EFFECT
+                value: clamped
+            })
+            false
+        }
+        .SetNewAppRuleApp { text } => {
+            s.new_app_rule_app = move text
+            false
+        }
+        .SetNewAppRuleLayer { text } => {
+            s.new_app_rule_layer = move text
+            false
+        }
+        .AddAppLayerRule => {
+            let pat = s.new_app_rule_app.trim()
+            if pat.is_empty() {
+                s.push_toast("Enter an app name (e.g. code, blender, obs).", .Warning)
+                return false
+            }
+            let lidx = try { std.num.parse_u64(s.new_app_rule_layer.trim())? } catch { _ => 0 }
+            let clamped = if lidx >= s.workspace.layers.len() { 0 } else { lidx }
+            s.workspace.app_layer_rules.push(thocky_core.AppLayerRule {
+                app_pattern: pat.clone()
+                layer_idx: clamped
+            })
+            s.new_app_rule_app = ""
+            s.push_toast("✓ Added app rule: $pat → Layer $clamped", .Success)
+            true
+        }
+        .RemoveAppLayerRule { idx } => {
+            let kept: Vec<thocky_core.AppLayerRule> = []
+            let i: u64 = 0
+            for r in s.workspace.app_layer_rules {
+                if i != idx { kept.push(r.clone()) }
+                i += 1
+            }
+            s.workspace.app_layer_rules = move kept
+            true
+        }
         .WindowResized { w, h } => {
             s.window_w = w
             s.window_h = h
@@ -2540,68 +2725,126 @@ pub fn update(
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, thocky_core.PlatformNative } {
     if msg is .Tick {
         s.pump_hardware(thocky_core.now_ms(), mut cmds)
-        if !s.startup_update_checked && s.hw.is_some() && s.config.check_updates {
-            s.startup_tick_count += 1
-            if s.startup_tick_count == 12 {
-                s.startup_update_checked = true
-                match thocky_core.check_for_update(thocky_core.APP_VERSION) {
-                    .Available { release } => {
-                        let tag = release.tag_name.clone()
-                        s.update_status_text = "Update available: $tag"
-                        s.available_update = .Some(move release)
-                        s.logger.log("update available: $tag")
-                    }
-                    .UpToDate { current } => {
-                        s.update_status_text = "Up to date (v$current)"
-                    }
-                    .Failed { .. } => {}
-                }
-            }
+        s.startup_tick_count += 1
+        // Defer cleaning `<exe>.old` until the GUI has rendered cleanly (~20 ticks).
+        if !s.old_binary_cleaned && s.startup_tick_count >= 20 {
+            s.old_binary_cleaned = true
+            thocky_core.PlatformNative.cleanup_old_binary()
         }
+        // Poll Vial unlock progress while interactive unlock is active.
+        if s.vial_unlock_status.in_progress && !s.vial_unlock_status.unlocked && (s.startup_tick_count % 4 == 0) {
+            s.queue_hw(thocky_core.HwCommand.PollVialUnlock)
+        }
+        // Start non-blocking background update check (static latest.json first, zero UI freeze!).
+        if !s.startup_update_checked && s.hw.is_some() && s.config.check_updates && s.startup_tick_count == 12 {
+            s.startup_update_checked = true
+            s.start_async_update_check(false)
+        }
+        // Poll non-blocking background update check task.
+        s.poll_async_update_check(mut cmds)
+        // Poll non-blocking background update download task.
+        s.poll_async_update_download(mut cmds)
         return
     }
     if msg is .CheckForUpdates {
         s.startup_update_checked = true
-        match thocky_core.check_for_update(thocky_core.APP_VERSION) {
-            .Available { release } => {
-                let tag = release.tag_name.clone()
-                s.update_status_text = "Update available: $tag"
-                s.available_update = .Some(move release)
-                s.push_toast_timed("Update $tag is ready — click ↓ in the top bar to install.", .Info, mut cmds)
-            }
-            .UpToDate { current } => {
-                s.available_update = .None
-                s.update_status_text = "Up to date (v$current)"
-                s.push_toast_timed("✓ Thocky v$current is up to date.", .Success, mut cmds)
-            }
-            .Failed { reason } => {
-                s.update_status_text = "Check failed"
-                s.push_toast_timed("Update check: $reason", .Warning, mut cmds)
-            }
-        }
+        s.start_async_update_check(true)
+        s.update_status_text = "Checking…"
         return
     }
     if msg is .InstallUpdate {
         if s.update_in_progress {
             return
         }
+        if s.install_hint is .Some(hint) {
+            s.push_toast_timed(hint, .Info, mut cmds)
+            return
+        }
         let .Some(rel) = s.available_update else {
             s.push_toast_timed("No update queued — click Check updates first.", .Info, mut cmds)
             return
         }
-        s.update_in_progress = true
-        s.update_status_text = "Downloading ${rel.tag_name}…"
-        let res = thocky_core.download_and_apply_update(rel.clone(), s.config.cache_dir, true)
-        s.update_in_progress = false
-        match move res {
-            .Ok(ok_msg) => {
-                s.update_status_text = ok_msg.clone()
-                s.logger.log("self-update succeeded: $ok_msg — relaunching")
-                s.should_exit_for_update = true
+        if rel.asset_url.is_empty() {
+            s.push_toast_timed("Release ${rel.tag_name} does not contain ${rel.asset_name}. Download from ${rel.html_url}", .Warning, mut cmds)
+            return
+        }
+        // Fail-closed SHA-256 requirement before downloading.
+        let expected_sha = thocky_core.resolve_expected_sha256(rel.clone())
+        if expected_sha.is_none() {
+            s.update_status_text = "Missing checksum"
+            s.push_toast_timed("Missing SHA-256 checksum for ${rel.asset_name} — aborted update (fail-closed).", .Error, mut cmds)
+            return
+        }
+        let staged = thocky_core.staged_update_path(rel.asset_name, s.config.cache_dir)
+        if thocky_core.native_path_parent(staged) is .Some(dir) {
+            let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => {} }
+        }
+        let task = thocky_core.PlatformNative.http_dl_async_start(
+            std.bytes.of_str(rel.asset_url),
+            std.bytes.of_str(staged),
+        )
+        if task > 0 {
+            s.update_in_progress = true
+            s.update_status_text = "Downloading ${rel.tag_name}…"
+            s.async_dl_task = task
+            s.async_dl_release = .Some(rel.clone())
+            s.async_dl_sha = move expected_sha
+            s.async_dl_staged = move staged
+        } else {
+            s.push_toast_timed("Could not start background update download.", .Error, mut cmds)
+        }
+        return
+    }
+    if msg is .ImportViaLayout {
+        let p = s.via_layout_path_text.trim()
+        if p.is_empty() {
+            s.push_toast_timed("Enter path to a VIA/Vial layout .json file.", .Warning, mut cmds)
+            return
+        }
+        let raw = try {
+            std.sys.Fs.read_text(p)?
+        } catch {
+            _ => {
+                s.push_toast_timed("Could not read layout JSON at $p", .Error, mut cmds)
+                return
             }
-            .Err(err_msg) => {
-                s.update_status_text = "Update failed"
-                s.push_toast_timed(err_msg, .Error, mut cmds)
+        }
+        match thocky_core.parse_via_layout_json(raw) {
+            .Some(pl) => {
+                let pname = pl.name.clone()
+                let kcount = pl.keys.len()
+                s.custom_physical_layout = .Some(pl.clone())
+                s.workspace.custom_layout_json = .Some(move raw)
+                s.layout_mismatch_active = false
+                s.layout_mismatch_confirmed = true
+                s.queue_hw(thocky_core.HwCommand.SetPhysicalLayout { layout: .Some(move pl) })
+                s.persist()
+                s.push_toast_timed("✓ Loaded VIA layout '$pname' ($kcount keys)", .Success, mut cmds)
+            }
+            .None => {
+                s.push_toast_timed("Invalid VIA/KLE layout JSON (missing layouts.keymap).", .Error, mut cmds)
+            }
+        }
+        return
+    }
+    if msg is .RestoreInitialBackup {
+        let .Via { info } = s.connection else {
+            s.push_toast_timed("Connect your board first to restore its initial backup.", .Warning, mut cmds)
+            return
+        }
+        let .Some(sp) = s.config.state_path else {
+            s.push_toast_timed("No backup storage path configured.", .Warning, mut cmds)
+            return
+        }
+        match thocky_core.load_initial_board_backup(sp, info.vid, info.pid) {
+            .Some(bak) => {
+                s.queue_hw(thocky_core.HwCommand.RestoreBoardBackup {
+                    backup: move bak
+                    layout_id: s.workspace.layout_id.clone()
+                })
+            }
+            .None => {
+                s.push_toast_timed("No initial backup found for 0x${thocky_core.hex_u16(info.vid)}:0x${thocky_core.hex_u16(info.pid)} yet.", .Warning, mut cmds)
             }
         }
         return
@@ -2714,5 +2957,114 @@ pub fn update(
     }
     if update_ui(mut s, move msg, mut cmds) {
         s.persist()
+    }
+}
+
+priv fn AppState.start_async_update_check(
+    mut s: AppState,
+    user_initiated: bool,
+) needs { thocky_core.PlatformNative } {
+    if s.async_check_task > 0 {
+        return
+    }
+    let url = thocky_core.LATEST_MANIFEST_URL
+    let task = thocky_core.PlatformNative.http_get_async_start(std.bytes.of_str(url), 32_768)
+    if task > 0 {
+        s.async_check_task = task
+        s.async_check_stage = 1u8
+    } else if user_initiated {
+        s.update_status_text = "Check unavailable"
+    }
+}
+
+priv fn AppState.poll_async_update_check(
+    mut s: AppState,
+    mut cmds: ui.Cmds<Msg>,
+) needs { std.sys.Fs, std.sys.Clock, thocky_core.PlatformNative } {
+    if s.async_check_task <= 0 {
+        return
+    }
+    let cap: u64 = if s.async_check_stage == 1u8 { 32_768 } else { 262_144 }
+    let buf: Vec<u8> = []
+    let i: u64 = 0
+    while i < cap {
+        buf.push(0u8)
+        i += 1
+    }
+    let n = thocky_core.PlatformNative.http_get_async_poll(s.async_check_task, mut buf)
+    if n == -2 {
+        return // still running in background thread
+    }
+    s.async_check_task = 0
+    let stage = s.async_check_stage
+    s.async_check_stage = 0u8
+
+    if n > 0 {
+        let body = std.text.from_utf8_lossy(buf[0..n.to_u64()])
+        match thocky_core.evaluate_release_payload(body, thocky_core.APP_VERSION, std.os.windows()) {
+            .Available { release } => {
+                let tag = release.tag_name.clone()
+                s.update_status_text = "Update available: $tag"
+                s.available_update = .Some(move release)
+                s.logger.log("update available (async): $tag")
+                return
+            }
+            .UpToDate { current } => {
+                s.available_update = .None
+                s.update_status_text = "Up to date (v$current)"
+                return
+            }
+            .Failed { .. } => {}
+        }
+    }
+    // Stage 1 (static latest.json) failed or unparseable -> fall back to GitHub API (256 KB).
+    if stage == 1u8 {
+        let api_url = "https://api.github.com/repos/${thocky_core.GITHUB_REPO}/releases/latest"
+        let task2 = thocky_core.PlatformNative.http_get_async_start(std.bytes.of_str(api_url), 262_144)
+        if task2 > 0 {
+            s.async_check_task = task2
+            s.async_check_stage = 2u8
+        }
+    } else {
+        s.update_status_text = "v${thocky_core.APP_VERSION}"
+        let _ = cmds
+    }
+}
+
+priv fn AppState.poll_async_update_download(
+    mut s: AppState,
+    mut cmds: ui.Cmds<Msg>,
+) needs { std.sys.Fs, std.sys.Clock, thocky_core.PlatformNative } {
+    if s.async_dl_task <= 0 {
+        return
+    }
+    let rc = thocky_core.PlatformNative.http_dl_async_poll(s.async_dl_task)
+    if rc == -2 {
+        return // still downloading in background thread
+    }
+    s.async_dl_task = 0
+    s.update_in_progress = false
+    let rel_opt = std.mem.take(mut s.async_dl_release)
+    let sha_opt = std.mem.take(mut s.async_dl_sha)
+    let staged = s.async_dl_staged.clone()
+    s.async_dl_staged = ""
+
+    let .Some(rel) = rel_opt else { return }
+    if rc != 0 {
+        let _ = try { std.sys.Fs.remove(staged)? } catch { std.sys.IoError { .. } => {} }
+        s.update_status_text = "Download failed"
+        s.push_toast_timed("Failed downloading ${rel.asset_name}.", .Error, mut cmds)
+        return
+    }
+    match thocky_core.verify_and_apply_staged_update(rel, staged, sha_opt, true) {
+        .Ok(ok_msg) => {
+            s.update_status_text = ok_msg.clone()
+            s.logger.log("self-update succeeded (async): $ok_msg — relaunching")
+            s.should_exit_for_update = true
+        }
+        .Err(err_msg) => {
+            s.update_status_text = "Update aborted"
+            s.push_toast_timed(err_msg, .Error, mut cmds)
+        }
     }
 }

@@ -1,5 +1,6 @@
 // Fallback native platform stub for non-Linux / non-Windows targets (e.g. macOS).
 #include "thocky_platform.h"
+#include "thocky_lzma.h"
 
 int32_t thocky_last_error(void) { return 0; }
 
@@ -86,6 +87,18 @@ int32_t thocky_register_uninstall(const uint8_t *exe_utf8, size_t exe_len, const
 
 int32_t thocky_unregister_uninstall(void) { return -1; }
 void thocky_cleanup_old_binary(void) {}
+int32_t thocky_rollback_binary(void) { return -1; }
+int32_t thocky_gui_acquire_lock(void) { return 1; }
+void thocky_gui_release_lock(void) {}
+
+int64_t thocky_active_window_app(uint8_t *out_buf, size_t out_cap) {
+    (void)out_buf; (void)out_cap;
+    return 0;
+}
+
+int64_t thocky_lzma_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap) {
+    return thocky_lzma_decompress_impl(src, src_len, dst, dst_cap);
+}
 
 int64_t thocky_http_get(const uint8_t *url, size_t url_len, uint8_t *out_buf, size_t out_cap) {
     (void)url; (void)url_len; (void)out_buf; (void)out_cap;
@@ -104,6 +117,28 @@ int32_t thocky_file_sha256(const uint8_t *path, size_t path_len, uint8_t *out_he
 
 int32_t thocky_apply_self_update(const uint8_t *staged_path, size_t staged_len, int32_t relaunch_gui) {
     (void)staged_path; (void)staged_len; (void)relaunch_gui;
+    return -1;
+}
+
+int64_t thocky_http_get_async_start(const uint8_t *url, size_t url_len, size_t max_bytes) {
+    (void)url; (void)url_len; (void)max_bytes;
+    return 0;
+}
+
+int64_t thocky_http_get_async_poll(int64_t task, uint8_t *out_buf, size_t out_cap) {
+    (void)task; (void)out_buf; (void)out_cap;
+    return -1;
+}
+
+void thocky_http_get_async_cancel(int64_t task) { (void)task; }
+
+int64_t thocky_http_dl_async_start(const uint8_t *url, size_t url_len, const uint8_t *dest, size_t dest_len) {
+    (void)url; (void)url_len; (void)dest; (void)dest_len;
+    return 0;
+}
+
+int32_t thocky_http_dl_async_poll(int64_t task) {
+    (void)task;
     return -1;
 }
 

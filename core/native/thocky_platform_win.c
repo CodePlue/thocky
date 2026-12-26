@@ -29,6 +29,7 @@
 
 #include "thocky_platform.h"
 #include "thocky_sha256.h"
+#include "thocky_lzma.h"
 
 #include <windows.h>
 #include <winhttp.h>
@@ -165,10 +166,16 @@ static bool wcs_equals_ci(const wchar_t *a, const wchar_t *b) {
     return *a == L'\0' && *b == L'\0';
 }
 
-static int cmp_str_ptr(const void *a, const void *b) {
-    const char *sa = *(const char *const *)a;
-    const char *sb = *(const char *const *)b;
-    return strcmp(sa, sb);
+typedef struct WinHidRecSort {
+    int   prio;
+    char *line;
+} WinHidRecSort;
+
+static int cmp_win_hid_rec(const void *a, const void *b) {
+    const WinHidRecSort *ra = (const WinHidRecSort *)a;
+    const WinHidRecSort *rb = (const WinHidRecSort *)b;
+    if (ra->prio != rb->prio) return (rb->prio - ra->prio);
+    return strcmp(ra->line, rb->line);
 }
 
 // ── Windows HID Enumeration & Persistent Overlapped Session ─────────────
@@ -198,7 +205,7 @@ int64_t thocky_hid_enumerate(uint8_t *out_buf, size_t out_cap) {
         return 0;
     }
 
-    char *records[256];
+    WinHidRecSort records[256];
     size_t rec_count = 0;
 
     SP_DEVICE_INTERFACE_DATA if_data;
@@ -247,20 +254,22 @@ int64_t thocky_hid_enumerate(uint8_t *out_buf, size_t out_cap) {
         uint16_t vid = have_attrs ? (uint16_t)attrs.VendorID : 0u;
         uint16_t pid = have_attrs ? (uint16_t)attrs.ProductID : 0u;
 
-        bool is_via = false;
+        int via_prio = 0;
         PHIDP_PREPARSED_DATA ppd = NULL;
         if (HidD_GetPreparsedData(qh, &ppd) && ppd) {
             HIDP_CAPS caps;
             memset(&caps, 0, sizeof(caps));
             if (HidP_GetCaps(ppd, &caps) == HIDP_STATUS_SUCCESS) {
-                if (caps.UsagePage == 0xFF60u) {
-                    is_via = true;
+                if (caps.UsagePage == 0xFF60u && caps.Usage == 0x61u) {
+                    via_prio = 2;
+                } else if (caps.UsagePage == 0xFF60u) {
+                    via_prio = 1;
                 }
             }
             HidD_FreePreparsedData(ppd);
         }
 
-        if (is_via) {
+        if (via_prio > 0) {
             wchar_t prod_w[256];
             memset(prod_w, 0, sizeof(prod_w));
             char prod_utf8[512];
@@ -294,13 +303,15 @@ int64_t thocky_hid_enumerate(uint8_t *out_buf, size_t out_cap) {
                 int n = snprintf(
                     rec, sizeof(rec),
                     "%s\t%04X\t%04X\t%d\t%d\t%s\n",
-                    path_utf8, (unsigned)vid, (unsigned)pid, is_via ? 1 : 0, acc, prod_utf8
+                    path_utf8, (unsigned)vid, (unsigned)pid, 1, acc, prod_utf8
                 );
                 if (n > 0) {
                     char *dup = (char *)malloc((size_t)n + 1);
                     if (dup) {
                         memcpy(dup, rec, (size_t)n + 1);
-                        records[rec_count++] = dup;
+                        records[rec_count].prio = via_prio;
+                        records[rec_count].line = dup;
+                        rec_count++;
                     }
                 }
             }
@@ -313,17 +324,16 @@ int64_t thocky_hid_enumerate(uint8_t *out_buf, size_t out_cap) {
     SetupDiDestroyDeviceInfoList(dev_info);
 
     if (rec_count > 1) {
-        qsort(records, rec_count, sizeof(char *), cmp_str_ptr);
+        qsort(records, rec_count, sizeof(WinHidRecSort), cmp_win_hid_rec);
     }
-
     size_t pos = 0;
     for (size_t i = 0; i < rec_count; i++) {
-        size_t n = strlen(records[i]);
+        size_t n = strlen(records[i].line);
         if (pos + n <= out_cap) {
-            memcpy(out_buf + pos, records[i], n);
+            memcpy(out_buf + pos, records[i].line, n);
             pos += n;
         }
-        free(records[i]);
+        free(records[i].line);
     }
     return (int64_t)pos;
 }
@@ -1097,7 +1107,7 @@ int32_t thocky_register_uninstall(const uint8_t *exe_utf8, size_t exe_len, const
     wchar_t wver[128];
     if (utf8_to_wide(exe_utf8, exe_len, wexe, 1024) <= 0) return 0;
     if (utf8_to_wide(ver_utf8, ver_len, wver, 128) <= 0) {
-        wcscpy(wver, L"0.3.0");
+        wcscpy(wver, L"0.4.0");
     }
 
     thocky_desktop_integrate(exe_utf8, exe_len);
@@ -1161,6 +1171,96 @@ void thocky_cleanup_old_binary(void) {
     DeleteFileW(old_path);
 }
 
+int32_t thocky_rollback_binary(void) {
+    wchar_t cur[1024];
+    DWORD n = GetModuleFileNameW(NULL, cur, 1020);
+    if (n == 0 || n >= 1010) return -1;
+    cur[n] = L'\0';
+    wchar_t old_path[1040];
+    swprintf(old_path, 1040, L"%ls.old", cur);
+    if (GetFileAttributesW(old_path) == INVALID_FILE_ATTRIBUTES) return -1;
+    wchar_t bad_path[1040];
+    swprintf(bad_path, 1040, L"%ls.bad", cur);
+    DeleteFileW(bad_path);
+    if (!MoveFileExW(cur, bad_path, MOVEFILE_REPLACE_EXISTING)) {
+        g_mf_last_err = (int32_t)GetLastError();
+        return -1;
+    }
+    if (!MoveFileExW(old_path, cur, MOVEFILE_REPLACE_EXISTING)) {
+        g_mf_last_err = (int32_t)GetLastError();
+        MoveFileExW(bad_path, cur, MOVEFILE_REPLACE_EXISTING);
+        return -1;
+    }
+    DeleteFileW(bad_path);
+    return 0;
+}
+
+static const wchar_t *kGuiMutexName = L"Local\\ThockyGuiRunning";
+static HANDLE g_gui_mutex = NULL;
+
+static BOOL CALLBACK focus_existing_thocky_cb(HWND hwnd, LPARAM lp) {
+    (void)lp;
+    wchar_t title[256];
+    if (GetWindowTextW(hwnd, title, 256) > 0 && wcsstr(title, L"Thocky") != NULL && IsWindowVisible(hwnd)) {
+        if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+int32_t thocky_gui_acquire_lock(void) {
+    HANDLE m = CreateMutexW(NULL, TRUE, kGuiMutexName);
+    if (!m) return 1;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(m);
+        EnumWindows(focus_existing_thocky_cb, 0);
+        return 0;
+    }
+    g_gui_mutex = m;
+    return 1;
+}
+
+void thocky_gui_release_lock(void) {
+    if (g_gui_mutex) {
+        ReleaseMutex(g_gui_mutex);
+        CloseHandle(g_gui_mutex);
+        g_gui_mutex = NULL;
+    }
+}
+
+int64_t thocky_active_window_app(uint8_t *out_buf, size_t out_cap) {
+    if (!out_buf || out_cap == 0) return 0;
+    HWND hwnd = GetForegroundWindow();
+    if (!hwnd) return 0;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0) return 0;
+    HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hp) return 0;
+    wchar_t path[1024];
+    DWORD sz = 1024;
+    int64_t res = 0;
+    if (QueryFullProcessImageNameW(hp, 0, path, &sz) && sz > 0) {
+        const wchar_t *base = wcsrchr(path, L'\\');
+        if (!base) base = wcsrchr(path, L'/');
+        base = base ? (base + 1) : path;
+        char utf8[256];
+        int n = wide_to_utf8(base, utf8, (int)sizeof(utf8));
+        if (n > 0) {
+            size_t copy = (size_t)n < out_cap ? (size_t)n : out_cap;
+            memcpy(out_buf, utf8, copy);
+            res = (int64_t)copy;
+        }
+    }
+    CloseHandle(hp);
+    return res;
+}
+
+int64_t thocky_lzma_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap) {
+    return thocky_lzma_decompress_impl(src, src_len, dst, dst_cap);
+}
+
 // ── Native WinHTTP HTTPS Client + SHA-256 + Atomic Self-Update ──────────
 
 static bool winhttp_fetch_internal(
@@ -1188,7 +1288,7 @@ static bool winhttp_fetch_internal(
     }
 
     HINTERNET hSession = WinHttpOpen(
-        L"Thocky-Updater/0.3",
+        L"Thocky-Updater/0.4",
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_NO_PROXY_NAME,
         WINHTTP_NO_PROXY_BYPASS,
@@ -1393,6 +1493,123 @@ int32_t thocky_apply_self_update(const uint8_t *staged_path, size_t staged_len, 
         }
     }
     return 0;
+}
+
+// ── Background Async WinHTTP Workers (CreateThread) ─────────────────────
+
+typedef struct ThockyWinAsyncGet {
+    HANDLE   thread;
+    wchar_t  url[2048];
+    size_t   max_bytes;
+    uint8_t *buf;
+    size_t   got;
+    LONG     state; // 0=running, 1=ok, -1=failed
+} ThockyWinAsyncGet;
+
+static DWORD WINAPI win_async_get_proc(LPVOID arg) {
+    ThockyWinAsyncGet *t = (ThockyWinAsyncGet *)arg;
+    uint8_t *buf = (uint8_t *)malloc(t->max_bytes > 0 ? t->max_bytes : 1);
+    size_t got = 0;
+    bool ok = false;
+    if (buf) {
+        ok = winhttp_fetch_internal(t->url, buf, t->max_bytes, &got, NULL);
+    }
+    if (ok) {
+        t->buf = buf;
+        t->got = got;
+        InterlockedExchange(&t->state, 1);
+    } else {
+        free(buf);
+        InterlockedExchange(&t->state, -1);
+    }
+    return 0;
+}
+
+int64_t thocky_http_get_async_start(const uint8_t *url, size_t url_len, size_t max_bytes) {
+    if (!url || url_len == 0 || max_bytes == 0 || max_bytes > (4u * 1024u * 1024u)) return 0;
+    ThockyWinAsyncGet *t = (ThockyWinAsyncGet *)calloc(1, sizeof(ThockyWinAsyncGet));
+    if (!t) return 0;
+    if (utf8_to_wide(url, url_len, t->url, 2048) <= 0 || wcsncmp(t->url, L"https://", 8) != 0) {
+        free(t);
+        return 0;
+    }
+    t->max_bytes = max_bytes;
+    t->thread = CreateThread(NULL, 0, win_async_get_proc, t, 0, NULL);
+    if (!t->thread) {
+        free(t);
+        return 0;
+    }
+    return (int64_t)(uintptr_t)t;
+}
+
+int64_t thocky_http_get_async_poll(int64_t task, uint8_t *out_buf, size_t out_cap) {
+    if (task <= 0) return -1;
+    ThockyWinAsyncGet *t = (ThockyWinAsyncGet *)(uintptr_t)task;
+    LONG st = InterlockedCompareExchange(&t->state, 0, 0);
+    if (st == 0) return -2;
+    WaitForSingleObject(t->thread, INFINITE);
+    CloseHandle(t->thread);
+    int64_t res = -1;
+    if (st == 1 && out_buf && out_cap > 0 && t->buf) {
+        size_t copy = t->got < out_cap ? t->got : out_cap;
+        memcpy(out_buf, t->buf, copy);
+        res = (int64_t)copy;
+    }
+    free(t->buf);
+    free(t);
+    return res;
+}
+
+void thocky_http_get_async_cancel(int64_t task) {
+    if (task <= 0) return;
+    ThockyWinAsyncGet *t = (ThockyWinAsyncGet *)(uintptr_t)task;
+    WaitForSingleObject(t->thread, INFINITE);
+    CloseHandle(t->thread);
+    free(t->buf);
+    free(t);
+}
+
+typedef struct ThockyWinAsyncDl {
+    HANDLE  thread;
+    wchar_t url[2048];
+    wchar_t dest[1024];
+    LONG    state; // 0=running, 1=ok, -1=failed
+} ThockyWinAsyncDl;
+
+static DWORD WINAPI win_async_dl_proc(LPVOID arg) {
+    ThockyWinAsyncDl *t = (ThockyWinAsyncDl *)arg;
+    bool ok = winhttp_fetch_internal(t->url, NULL, 0, NULL, t->dest);
+    InterlockedExchange(&t->state, ok ? 1 : -1);
+    return 0;
+}
+
+int64_t thocky_http_dl_async_start(const uint8_t *url, size_t url_len, const uint8_t *dest, size_t dest_len) {
+    if (!url || !dest) return 0;
+    ThockyWinAsyncDl *t = (ThockyWinAsyncDl *)calloc(1, sizeof(ThockyWinAsyncDl));
+    if (!t) return 0;
+    if (utf8_to_wide(url, url_len, t->url, 2048) <= 0
+        || utf8_to_wide(dest, dest_len, t->dest, 1024) <= 0
+        || wcsncmp(t->url, L"https://", 8) != 0) {
+        free(t);
+        return 0;
+    }
+    t->thread = CreateThread(NULL, 0, win_async_dl_proc, t, 0, NULL);
+    if (!t->thread) {
+        free(t);
+        return 0;
+    }
+    return (int64_t)(uintptr_t)t;
+}
+
+int32_t thocky_http_dl_async_poll(int64_t task) {
+    if (task <= 0) return -1;
+    ThockyWinAsyncDl *t = (ThockyWinAsyncDl *)(uintptr_t)task;
+    LONG st = InterlockedCompareExchange(&t->state, 0, 0);
+    if (st == 0) return -2;
+    WaitForSingleObject(t->thread, INFINITE);
+    CloseHandle(t->thread);
+    free(t);
+    return (st == 1) ? 0 : -1;
 }
 
 // ── Windows Offline Key-Press Highlight Monitor (Win32 Raw Input) ───────

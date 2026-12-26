@@ -44,6 +44,12 @@ jobs:
       - name: Fetch Blood packages
         run: blood pkg fetch
 
+      - name: Verify C11 native shims (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          clang -std=c11 -Wall -Wextra -fsyntax-only -Icore/native core/native/thocky_platform_linux.c
+          clang -std=c11 -Wall -Wextra -fsyntax-only -Icore/native core/native/thocky_platform_stub.c
+
       - name: Typecheck & ownership check
         run: blood check
 

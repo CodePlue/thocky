@@ -28,6 +28,9 @@ pub const CMD_GET_KEYBOARD_VALUE: u8 = 0x02u8
 pub const CMD_DYNAMIC_KEYMAP_GET_KEYCODE: u8 = 0x04u8
 pub const CMD_DYNAMIC_KEYMAP_SET_KEYCODE: u8 = 0x05u8
 pub const CMD_DYNAMIC_KEYMAP_RESET: u8 = 0x06u8
+pub const CMD_CUSTOM_SET_VALUE: u8 = 0x07u8
+pub const CMD_CUSTOM_GET_VALUE: u8 = 0x08u8
+pub const CMD_CUSTOM_SAVE: u8 = 0x09u8
 pub const CMD_MACRO_GET_COUNT: u8 = 0x0Cu8
 pub const CMD_MACRO_GET_BUFFER_SIZE: u8 = 0x0Du8
 pub const CMD_MACRO_GET_BUFFER: u8 = 0x0Eu8
@@ -37,13 +40,29 @@ pub const CMD_KEYMAP_GET_BUFFER: u8 = 0x12u8
 pub const CMD_GET_ENCODER: u8 = 0x14u8
 pub const CMD_SET_ENCODER: u8 = 0x15u8
 
+// VIA Custom Lighting Channels (v11+)
+pub const CHANNEL_BACKLIGHT: u8 = 0x01u8
+pub const CHANNEL_RGBLIGHT: u8 = 0x02u8
+pub const CHANNEL_RGB_MATRIX: u8 = 0x03u8
+pub const RGB_VAL_BRIGHTNESS: u8 = 0x01u8
+pub const RGB_VAL_EFFECT: u8 = 0x02u8
+
 // Vial Prefix & Subcommands (0xFE)
 pub const CMD_VIAL_PREFIX: u8 = 0xFEu8
 pub const VIAL_GET_KEYBOARD_ID: u8 = 0x00u8
+pub const VIAL_GET_SIZE: u8 = 0x01u8
+pub const VIAL_GET_DEFINITION: u8 = 0x02u8
+pub const VIAL_GET_ENCODER: u8 = 0x03u8
+pub const VIAL_SET_ENCODER: u8 = 0x04u8
+pub const VIAL_GET_UNLOCK_STATUS: u8 = 0x05u8
+pub const VIAL_UNLOCK_START: u8 = 0x06u8
+pub const VIAL_UNLOCK_POLL: u8 = 0x07u8
 pub const VIAL_DYNAMIC_ENTRY_OP: u8 = 0x0Du8
 pub const DYNAMIC_VIAL_GET_NUMBER_OF_ENTRIES: u8 = 0x00u8
 pub const DYNAMIC_VIAL_TAP_DANCE_GET: u8 = 0x01u8
 pub const DYNAMIC_VIAL_TAP_DANCE_SET: u8 = 0x02u8
+pub const DYNAMIC_VIAL_COMBO_GET: u8 = 0x03u8
+pub const DYNAMIC_VIAL_COMBO_SET: u8 = 0x04u8
 
 pub const KB_VALUE_SWITCH_MATRIX_STATE: u8 = 0x03u8
 
@@ -86,6 +105,32 @@ pub fn VialTapDanceEntry.default() -> VialTapDanceEntry {
     VialTapDanceEntry {}
 }
 
+/// Vial dynamic Combo slot (up to 4 trigger keys + 1 output action).
+@derive(Copy, Eq)
+pub struct VialComboEntry {
+    pub key1: u16 = 0u16
+    pub key2: u16 = 0u16
+    pub key3: u16 = 0u16
+    pub key4: u16 = 0u16
+    pub output: u16 = 0u16
+}
+
+pub fn VialComboEntry.default() -> VialComboEntry {
+    VialComboEntry {}
+}
+
+/// Vial security unlock state returned by `VIAL_GET_UNLOCK_STATUS`.
+@derive(Eq)
+pub struct VialUnlockStatus {
+    pub unlocked: bool = true
+    pub in_progress: bool = false
+    pub keys: Vec<(u8, u8)>
+}
+
+pub fn VialUnlockStatus.unlocked_default() -> VialUnlockStatus {
+    VialUnlockStatus { unlocked: true, in_progress: false, keys: [] }
+}
+
 @derive(Eq)
 pub struct ViaProbeInfo {
     pub path: str
@@ -97,7 +142,18 @@ pub struct ViaProbeInfo {
     pub macro_count: u64
     pub macro_buffer_size: u64
     pub vial_protocol: Option<u32>
+    pub vial_uid: str = ""
     pub tap_dance_count: u8
+    pub combo_count: u8 = 0u8
+    pub unlocked: bool = true
+}
+
+pub fn ViaProbeInfo.device_key(p: ViaProbeInfo) -> str {
+    if !p.vial_uid.is_empty() {
+        "vial:${p.vial_uid}"
+    } else {
+        "${hex_u16(p.vid)}:${hex_u16(p.pid)}"
+    }
 }
 
 pub fn ViaProbeInfo.is_vial(p: ViaProbeInfo) -> bool {
@@ -319,7 +375,13 @@ pub struct MockVial {
     pub matrix_rows: Vec<u8>
     pub macro_buf: Vec<u8>
     pub tap_dances: Vec<VialTapDanceEntry>
+    pub combos: Vec<VialComboEntry>
     pub vial_enabled: bool
+    pub vial_unlocked: bool
+    pub vial_unlock_keys: Vec<(u8, u8)>
+    pub vial_definition_xz: Vec<u8>
+    pub rgb_brightness: u8
+    pub rgb_effect: u8
     pub fail_next_transient: u8
     pub fail_all_with_disconnect: bool
 }
@@ -349,6 +411,12 @@ pub fn MockVial.new(layers: u64, rows: u64, cols: u64, vial_enabled: bool) -> Mo
         tap_dances.push(VialTapDanceEntry.default())
         td += 1
     }
+    let combos: Vec<VialComboEntry> = []
+    let cb: u64 = 0
+    while cb < 4 {
+        combos.push(VialComboEntry.default())
+        cb += 1
+    }
     MockVial {
         protocol_version: 0x000Cu16
         keymap: move keymap
@@ -360,7 +428,13 @@ pub fn MockVial.new(layers: u64, rows: u64, cols: u64, vial_enabled: bool) -> Mo
         matrix_rows: move matrix_rows
         macro_buf: move macro_buf
         tap_dances: move tap_dances
+        combos: move combos
         vial_enabled
+        vial_unlocked: true
+        vial_unlock_keys: []
+        vial_definition_xz: []
+        rgb_brightness: 180u8
+        rgb_effect: 1u8
         fail_next_transient: 0u8
         fail_all_with_disconnect: false
     }
@@ -477,6 +551,18 @@ pub fn MockVial.transact(mut m: MockVial, cmd: u8, payload: [u8]) -> [u8; 32] fa
             m.macro_buf[off + i] = payload[3 + i]
             i += 1
         }
+    } else if cmd == CMD_CUSTOM_GET_VALUE && payload.len() >= 2 {
+        resp[1] = payload[0]
+        resp[2] = payload[1]
+        resp[3] = if payload[1] == RGB_VAL_BRIGHTNESS { m.rgb_brightness } else { m.rgb_effect }
+    } else if cmd == CMD_CUSTOM_SET_VALUE && payload.len() >= 3 {
+        if payload[1] == RGB_VAL_BRIGHTNESS { m.rgb_brightness = payload[2] }
+        else if payload[1] == RGB_VAL_EFFECT { m.rgb_effect = payload[2] }
+        resp[1] = payload[0]
+        resp[2] = payload[1]
+        resp[3] = payload[2]
+    } else if cmd == CMD_CUSTOM_SAVE {
+        resp[1] = if payload.len() > 0 { payload[0] } else { 0u8 }
     } else if cmd == CMD_VIAL_PREFIX {
         if !m.vial_enabled {
             resp[0] = 0xFFu8
@@ -494,9 +580,58 @@ pub fn MockVial.transact(mut m: MockVial, cmd: u8, payload: [u8]) -> [u8; 32] fa
             resp[9] = 0x33u8
             resp[10] = 0x22u8
             resp[11] = 0x11u8
+        } else if payload[0] == VIAL_GET_SIZE {
+            let sz = m.vial_definition_xz.len().to_u32()
+            resp[0] = (sz & 0xFFu32).to_u8()
+            resp[1] = ((sz >> 8) & 0xFFu32).to_u8()
+            resp[2] = ((sz >> 16) & 0xFFu32).to_u8()
+            resp[3] = ((sz >> 24) & 0xFFu32).to_u8()
+        } else if payload[0] == VIAL_GET_DEFINITION && payload.len() >= 5 {
+            let page = payload[1].to_u64()
+                | (payload[2].to_u64() << 8)
+                | (payload[3].to_u64() << 16)
+                | (payload[4].to_u64() << 24)
+            let off = page * 32
+            let i: u64 = 0
+            while i < 32 && off + i < m.vial_definition_xz.len() {
+                resp[i] = m.vial_definition_xz[off + i]
+                i += 1
+            }
+        } else if payload[0] == VIAL_GET_ENCODER && payload.len() >= 3 {
+            let kc = m.enc_cw
+            if payload[2] == 0u8 {
+                kc = m.enc_ccw
+            }
+            let _ = payload[1]
+            // Vial encoder get returns [ccw_hi, ccw_lo, cw_hi, cw_lo]
+            resp[0] = ((m.enc_ccw >> 8) & 0xFFu16).to_u8()
+            resp[1] = (m.enc_ccw & 0xFFu16).to_u8()
+            resp[2] = ((m.enc_cw >> 8) & 0xFFu16).to_u8()
+            resp[3] = (m.enc_cw & 0xFFu16).to_u8()
+            let _ = kc
+        } else if payload[0] == VIAL_SET_ENCODER && payload.len() >= 6 {
+            let kc = (payload[4].to_u16() << 8) | payload[5].to_u16()
+            if payload[3] != 0u8 { m.enc_cw = kc } else { m.enc_ccw = kc }
+            resp[0] = 0u8
+        } else if payload[0] == VIAL_GET_UNLOCK_STATUS {
+            resp[0] = if m.vial_unlocked { 1u8 } else { 0u8 }
+            resp[1] = 0u8
+            let ki: u64 = 0
+            while ki < m.vial_unlock_keys.len() && 2 + ki * 2 + 1 < 32 {
+                resp[2 + ki * 2] = m.vial_unlock_keys[ki].0
+                resp[2 + ki * 2 + 1] = m.vial_unlock_keys[ki].1
+                ki += 1
+            }
+        } else if payload[0] == VIAL_UNLOCK_START {
+            resp[0] = 0u8
+        } else if payload[0] == VIAL_UNLOCK_POLL {
+            resp[0] = if m.vial_unlocked { 1u8 } else { 0u8 }
+            resp[1] = 0u8
+            resp[2] = if m.vial_unlocked { 0u8 } else { 2u8 }
         } else if payload[0] == VIAL_DYNAMIC_ENTRY_OP {
             if payload[1] == DYNAMIC_VIAL_GET_NUMBER_OF_ENTRIES {
                 resp[0] = m.tap_dances.len().to_u8()
+                resp[1] = m.combos.len().to_u8()
             } else if payload[1] == DYNAMIC_VIAL_TAP_DANCE_GET {
                 let td = m.tap_dances[payload[2].to_u64()]
                 resp[0] = 0u8
@@ -520,6 +655,38 @@ pub fn MockVial.transact(mut m: MockVial, cmd: u8, payload: [u8]) -> [u8; 32] fa
                     tapping_term_ms: payload[11].to_u16() | (payload[12].to_u16() << 8)
                 }
                 resp[0] = 0u8
+            } else if payload[1] == DYNAMIC_VIAL_COMBO_GET && payload.len() >= 3 {
+                let idx = payload[2].to_u64()
+                if idx < m.combos.len() {
+                    let cb = m.combos[idx]
+                    resp[0] = 0u8
+                    resp[1] = (cb.key1 & 0xFFu16).to_u8()
+                    resp[2] = ((cb.key1 >> 8) & 0xFFu16).to_u8()
+                    resp[3] = (cb.key2 & 0xFFu16).to_u8()
+                    resp[4] = ((cb.key2 >> 8) & 0xFFu16).to_u8()
+                    resp[5] = (cb.key3 & 0xFFu16).to_u8()
+                    resp[6] = ((cb.key3 >> 8) & 0xFFu16).to_u8()
+                    resp[7] = (cb.key4 & 0xFFu16).to_u8()
+                    resp[8] = ((cb.key4 >> 8) & 0xFFu16).to_u8()
+                    resp[9] = (cb.output & 0xFFu16).to_u8()
+                    resp[10] = ((cb.output >> 8) & 0xFFu16).to_u8()
+                } else {
+                    resp[0] = 0xFFu8
+                }
+            } else if payload[1] == DYNAMIC_VIAL_COMBO_SET && payload.len() >= 13 {
+                let idx = payload[2].to_u64()
+                if idx < m.combos.len() {
+                    m.combos[idx] = VialComboEntry {
+                        key1: payload[3].to_u16() | (payload[4].to_u16() << 8)
+                        key2: payload[5].to_u16() | (payload[6].to_u16() << 8)
+                        key3: payload[7].to_u16() | (payload[8].to_u16() << 8)
+                        key4: payload[9].to_u16() | (payload[10].to_u16() << 8)
+                        output: payload[11].to_u16() | (payload[12].to_u16() << 8)
+                    }
+                    resp[0] = 0u8
+                } else {
+                    resp[0] = 0xFFu8
+                }
             } else {
                 resp[0] = 0xFFu8
             }
@@ -603,7 +770,9 @@ pub struct ViaClient {
     pub macro_count: u64
     pub macro_buffer_size: u64
     pub vial_protocol: Option<u32>
+    pub vial_uid: str
     pub tap_dance_count: u8
+    pub combo_count: u8
     pub read_retry: BackoffSchedule
 }
 
@@ -615,7 +784,9 @@ pub fn ViaClient.new(move transport: ViaTransport) -> ViaClient {
         macro_count: 16
         macro_buffer_size: 256
         vial_protocol: .None
+        vial_uid: ""
         tap_dance_count: 0u8
+        combo_count: 0u8
         read_retry: BackoffSchedule.spaced(15).up_to(2u32)
     }
 }
@@ -690,7 +861,10 @@ pub fn ViaClient.probe(
     }
 
     c.vial_protocol = .None
+    c.vial_uid = ""
     c.tap_dance_count = 0u8
+    c.combo_count = 0u8
+    let unlocked = true
     let vprobe: [u8; 1] = [VIAL_GET_KEYBOARD_ID]
     let vresp_opt = try {
         Option<[u8; 32]>.Some(c.transact_idempotent_read(CMD_VIAL_PREFIX, vprobe)?)
@@ -707,6 +881,7 @@ pub fn ViaClient.probe(
                 || vresp[8] != 0u8 || vresp[9] != 0u8 || vresp[10] != 0u8 || vresp[11] != 0u8
             if vproto <= 10u32 && uid_nonzero {
                 c.vial_protocol = .Some(vproto)
+                c.vial_uid = "${hex_u8(vresp[11])}${hex_u8(vresp[10])}${hex_u8(vresp[9])}${hex_u8(vresp[8])}${hex_u8(vresp[7])}${hex_u8(vresp[6])}${hex_u8(vresp[5])}${hex_u8(vresp[4])}"
                 if vproto >= 4u32 {
                     let td_req: [u8; 2] = [VIAL_DYNAMIC_ENTRY_OP, DYNAMIC_VIAL_GET_NUMBER_OF_ENTRIES]
                     let td_opt = try {
@@ -716,8 +891,15 @@ pub fn ViaClient.probe(
                     }
                     if td_opt is .Some(dresp) {
                         c.tap_dance_count = if dresp[0] > 32u8 { 32u8 } else { dresp[0] }
+                        c.combo_count = if dresp[1] > 32u8 { 32u8 } else { dresp[1] }
                     }
                 }
+                let ustat = try {
+                    c.get_unlock_status()?
+                } catch {
+                    _ => VialUnlockStatus.unlocked_default()
+                }
+                unlocked = ustat.unlocked
             }
         }
     }
@@ -730,7 +912,10 @@ pub fn ViaClient.probe(
         macro_count: c.macro_count
         macro_buffer_size: c.macro_buffer_size
         vial_protocol: c.vial_protocol
+        vial_uid: c.vial_uid.clone()
         tap_dance_count: c.tap_dance_count
+        combo_count: c.combo_count
+        unlocked
     }
 }
 
@@ -745,7 +930,8 @@ pub fn ViaClient.get_keycode(
     if resp[0] != CMD_DYNAMIC_KEYMAP_GET_KEYCODE || resp[1] != layer || resp[2] != row || resp[3] != col {
         fail ViaError.Verification { reason: "Unexpected VIA key readback" }
     }
-    (resp[4].to_u16() << 8) | resp[5].to_u16()
+    let raw = (resp[4].to_u16() << 8) | resp[5].to_u16()
+    wire_to_canonical_keycode(raw, c.protocol_version, c.vial_protocol)
 }
 
 pub fn ViaClient.set_keycode(
@@ -755,10 +941,28 @@ pub fn ViaClient.set_keycode(
     col: u8,
     keycode: u16,
 ) needs { PlatformNative, std.sys.Clock } fails { ViaError } {
-    let hi = ((keycode >> 8) & 0xFFu16).to_u8()
-    let lo = (keycode & 0xFFu16).to_u8()
+    let wire_kc = canonical_to_wire_keycode(keycode, c.protocol_version, c.vial_protocol)
+    let hi = ((wire_kc >> 8) & 0xFFu16).to_u8()
+    let lo = (wire_kc & 0xFFu16).to_u8()
     let req: [u8; 5] = [layer, row, col, hi, lo]
     let _ = c.transport.transact(CMD_DYNAMIC_KEYMAP_SET_KEYCODE, req)?
+}
+
+/// Skip redundant flash/EEPROM writes when the board already holds `keycode` at `(layer, row, col)`.
+/// Returns `true` if a write actually occurred, `false` if skipped.
+pub fn ViaClient.set_keycode_if_changed(
+    mut c: ViaClient,
+    layer: u8,
+    row: u8,
+    col: u8,
+    keycode: u16,
+) -> bool needs { PlatformNative, std.sys.Clock } fails { ViaError } {
+    let existing = c.get_keycode(layer, row, col)?
+    if existing == keycode {
+        return false
+    }
+    c.set_keycode(layer, row, col, keycode)?
+    true
 }
 
 pub fn ViaClient.set_keycode_verified(
@@ -768,7 +972,7 @@ pub fn ViaClient.set_keycode_verified(
     col: u8,
     keycode: u16,
 ) -> u16 needs { PlatformNative, std.sys.Clock } fails { ViaError } {
-    c.set_keycode(layer, row, col, keycode)?
+    let _ = c.set_keycode_if_changed(layer, row, col, keycode)?
     c.get_keycode(layer, row, col)?
 }
 
@@ -800,7 +1004,16 @@ pub fn ViaClient.read_full_keymap(
         }
         offset += size
     }
-    decode_keymap_buffer(buffer, rows, cols, layers)
+    let decoded = decode_keymap_buffer(buffer, rows, cols, layers)
+    let out: Vec<Vec<u16>> = []
+    for layer_codes in move decoded {
+        let mapped: Vec<u16> = []
+        for kc in layer_codes {
+            mapped.push(wire_to_canonical_keycode(kc, c.protocol_version, c.vial_protocol))
+        }
+        out.push(move mapped)
+    }
+    out
 }
 
 pub fn ViaClient.get_encoder(
@@ -809,6 +1022,17 @@ pub fn ViaClient.get_encoder(
     encoder_id: u8,
     clockwise: bool,
 ) -> u16 needs { PlatformNative, std.sys.Clock } fails { ViaError } {
+    // Prefer native Vial encoder opcodes (0xFE 0x03) when connected to Vial firmware.
+    if c.vial_protocol.is_some() {
+        let req: [u8; 3] = [VIAL_GET_ENCODER, layer, encoder_id]
+        let resp = c.transact_idempotent_read(CMD_VIAL_PREFIX, req)?
+        let raw = if clockwise {
+            (resp[2].to_u16() << 8) | resp[3].to_u16()
+        } else {
+            (resp[0].to_u16() << 8) | resp[1].to_u16()
+        }
+        return wire_to_canonical_keycode(raw, c.protocol_version, c.vial_protocol)
+    }
     if c.protocol_version < 10u16 {
         return 0u16
     }
@@ -818,7 +1042,8 @@ pub fn ViaClient.get_encoder(
     if resp[0] != CMD_GET_ENCODER || resp[1] != layer || resp[2] != encoder_id || resp[3] != dir {
         fail ViaError.Verification { reason: "Unexpected VIA encoder readback" }
     }
-    (resp[4].to_u16() << 8) | resp[5].to_u16()
+    let raw = (resp[4].to_u16() << 8) | resp[5].to_u16()
+    wire_to_canonical_keycode(raw, c.protocol_version, c.vial_protocol)
 }
 
 pub fn ViaClient.set_encoder(
@@ -828,12 +1053,18 @@ pub fn ViaClient.set_encoder(
     clockwise: bool,
     keycode: u16,
 ) needs { PlatformNative, std.sys.Clock } fails { ViaError } {
+    let wire_kc = canonical_to_wire_keycode(keycode, c.protocol_version, c.vial_protocol)
+    let dir: u8 = if clockwise { 1u8 } else { 0u8 }
+    let hi = ((wire_kc >> 8) & 0xFFu16).to_u8()
+    let lo = (wire_kc & 0xFFu16).to_u8()
+    if c.vial_protocol.is_some() {
+        let req: [u8; 6] = [VIAL_SET_ENCODER, layer, encoder_id, dir, hi, lo]
+        let _ = c.transport.transact(CMD_VIAL_PREFIX, req)?
+        return
+    }
     if c.protocol_version < 10u16 {
         return
     }
-    let dir: u8 = if clockwise { 1u8 } else { 0u8 }
-    let hi = ((keycode >> 8) & 0xFFu16).to_u8()
-    let lo = (keycode & 0xFFu16).to_u8()
     let req: [u8; 5] = [layer, encoder_id, dir, hi, lo]
     let _ = c.transport.transact(CMD_SET_ENCODER, req)?
 }
@@ -845,7 +1076,7 @@ pub fn ViaClient.set_encoder_verified(
     clockwise: bool,
     keycode: u16,
 ) -> u16 needs { PlatformNative, std.sys.Clock } fails { ViaError } {
-    if c.protocol_version < 10u16 {
+    if c.vial_protocol.is_none() && c.protocol_version < 10u16 {
         fail ViaError.Verification { reason: "Encoder mapping unavailable on this firmware" }
     }
     c.set_encoder(layer, encoder_id, clockwise, keycode)?
@@ -858,34 +1089,48 @@ pub fn ViaClient.get_switch_matrix_state(
     cols: u64,
 ) -> Vec<(u64, u64)> needs { PlatformNative, std.sys.Clock } fails { ViaError } {
     let v12 = c.protocol_version >= 0x000Cu16
-    let resp = if v12 {
-        let p: [u8; 2] = [KB_VALUE_SWITCH_MATRIX_STATE, 0x00u8]
-        c.transport.transact(CMD_GET_KEYBOARD_VALUE, p)?
-    } else {
-        let p: [u8; 1] = [KB_VALUE_SWITCH_MATRIX_STATE]
-        c.transport.transact(CMD_GET_KEYBOARD_VALUE, p)?
-    }
-    let data_start: u64 = if v12 { 3 } else { 2 }
     let bytes_per_row: u64 = (cols + 7) / 8
+    if bytes_per_row == 0 {
+        return []
+    }
     let pressed: Vec<(u64, u64)> = []
-    let r: u64 = 0
-    while r < rows {
-        let row_mask: u32 = 0u32
-        let b: u64 = 0
-        while b < bytes_per_row {
-            let idx = data_start + r * bytes_per_row + b
-            let byte_val: u32 = if idx < 32 { resp[idx].to_u32() } else { 0u32 }
-            row_mask = (row_mask << 8) | byte_val
-            b += 1
+    let max_payload: u64 = if v12 { 29 } else { 30 }
+    let rows_per_page: u64 = max_payload / bytes_per_row
+    if rows_per_page == 0 { rows_per_page = 1 }
+
+    let row_offset: u64 = 0
+    while row_offset < rows {
+        let resp = if v12 {
+            let p: [u8; 2] = [KB_VALUE_SWITCH_MATRIX_STATE, row_offset.to_u8()]
+            c.transport.transact(CMD_GET_KEYBOARD_VALUE, p)?
+        } else {
+            let p: [u8; 1] = [KB_VALUE_SWITCH_MATRIX_STATE]
+            c.transport.transact(CMD_GET_KEYBOARD_VALUE, p)?
         }
-        let col: u64 = 0
-        while col < cols {
-            if ((row_mask >> col.to_u32()) & 1u32) != 0u32 {
-                pressed.push((r, col))
+        let data_start: u64 = if v12 { 3 } else { 2 }
+        let page_end = if row_offset + rows_per_page < rows { row_offset + rows_per_page } else { rows }
+        let r = row_offset
+        while r < page_end {
+            let local_r = r - row_offset
+            let row_mask: u32 = 0u32
+            let b: u64 = 0
+            while b < bytes_per_row {
+                let idx = data_start + local_r * bytes_per_row + b
+                let byte_val: u32 = if idx < 32 { resp[idx].to_u32() } else { 0u32 }
+                row_mask = (row_mask << 8) | byte_val
+                b += 1
             }
-            col += 1
+            let col: u64 = 0
+            while col < cols && col < 32 {
+                if ((row_mask >> col.to_u32()) & 1u32) != 0u32 {
+                    pressed.push((r, col))
+                }
+                col += 1
+            }
+            r += 1
         }
-        r += 1
+        if !v12 { break }
+        row_offset = page_end
     }
     pressed
 }
@@ -1020,4 +1265,189 @@ pub fn ViaClient.read_all_tap_dances(mut c: ViaClient) -> Vec<VialTapDanceEntry>
 pub fn ViaClient.reset_keymap(mut c: ViaClient) needs { PlatformNative, std.sys.Clock } fails { ViaError } {
     let empty: [u8; 0] = []
     let _ = c.transport.transact(CMD_DYNAMIC_KEYMAP_RESET, empty)?
+}
+
+// ── Vial Auto-Layout (GET_DEFINITION + XZ/LZMA Decompression) ───────────
+
+pub fn ViaClient.get_vial_definition(
+    mut c: ViaClient,
+) -> Option<str> needs { PlatformNative, std.sys.Clock } {
+    if c.vial_protocol.is_none() {
+        return .None
+    }
+    let sz_req: [u8; 1] = [VIAL_GET_SIZE]
+    let sz_resp = try {
+        c.transact_idempotent_read(CMD_VIAL_PREFIX, sz_req)?
+    } catch {
+        _ => return .None
+    }
+    let total_u32: u32 = sz_resp[0].to_u32()
+        | (sz_resp[1].to_u32() << 8)
+        | (sz_resp[2].to_u32() << 16)
+        | (sz_resp[3].to_u32() << 24)
+    let total = total_u32.to_u64()
+    if total == 0 || total > 65_536 {
+        return .None
+    }
+
+    let compressed: Vec<u8> = []
+    let page: u32 = 0u32
+    while compressed.len() < total {
+        let req: [u8; 5] = [
+            VIAL_GET_DEFINITION,
+            (page & 0xFFu32).to_u8(),
+            ((page >> 8) & 0xFFu32).to_u8(),
+            ((page >> 16) & 0xFFu32).to_u8(),
+            ((page >> 24) & 0xFFu32).to_u8(),
+        ]
+        let chunk = try {
+            c.transact_idempotent_read(CMD_VIAL_PREFIX, req)?
+        } catch {
+            _ => return .None
+        }
+        let i: u64 = 0
+        while i < 32 && compressed.len() < total {
+            compressed.push(chunk[i])
+            i += 1
+        }
+        page += 1u32
+    }
+
+    let out: Vec<u8> = []
+    let cap: u64 = 262_144
+    let oi: u64 = 0
+    while oi < cap {
+        out.push(0u8)
+        oi += 1
+    }
+    let dec_n = PlatformNative.lzma_decompress(compressed, mut out)
+    if dec_n <= 0 {
+        return .None
+    }
+    let end = dec_n.to_u64()
+    let clamped = if end > out.len() { out.len() } else { end }
+    try {
+        Option<str>.Some(std.text.from_utf8_slice(out.view_of()[0..clamped])?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+// ── Vial Security Unlock (`0xFE 0x05..0x07`) ────────────────────────────
+
+pub fn ViaClient.get_unlock_status(
+    mut c: ViaClient,
+) -> VialUnlockStatus needs { PlatformNative, std.sys.Clock } fails { ViaError } {
+    let req: [u8; 1] = [VIAL_GET_UNLOCK_STATUS]
+    let resp = c.transact_idempotent_read(CMD_VIAL_PREFIX, req)?
+    let unlocked = resp[0] == 1u8
+    let in_progress = resp[1] == 1u8
+    let keys: Vec<(u8, u8)> = []
+    let i: u64 = 2
+    while i + 1 < 32 {
+        let r = resp[i]
+        let col = resp[i + 1]
+        if r == 0xFFu8 && col == 0xFFu8 { break }
+        if i > 2 && r == 0u8 && col == 0u8 { break }
+        keys.push((r, col))
+        i += 2
+    }
+    VialUnlockStatus { unlocked, in_progress, keys: move keys }
+}
+
+pub fn ViaClient.unlock_start(mut c: ViaClient) needs { PlatformNative, std.sys.Clock } fails { ViaError } {
+    let req: [u8; 1] = [VIAL_UNLOCK_START]
+    let _ = c.transport.transact(CMD_VIAL_PREFIX, req)?
+}
+
+/// Poll Vial unlock progress. Returns `(unlocked, remaining_steps)`.
+pub fn ViaClient.unlock_poll(mut c: ViaClient) -> (bool, u8) needs { PlatformNative, std.sys.Clock } fails { ViaError } {
+    let req: [u8; 1] = [VIAL_UNLOCK_POLL]
+    let resp = c.transport.transact(CMD_VIAL_PREFIX, req)?
+    (resp[0] == 1u8, resp[2])
+}
+
+// ── Vial Combos (`DYNAMIC_VIAL_COMBO_GET`/`SET`) ────────────────────────
+
+pub fn ViaClient.read_combo(
+    mut c: ViaClient,
+    idx: u8,
+) -> VialComboEntry needs { PlatformNative, std.sys.Clock } fails { ViaError } {
+    let req: [u8; 3] = [VIAL_DYNAMIC_ENTRY_OP, DYNAMIC_VIAL_COMBO_GET, idx]
+    let resp = c.transact_idempotent_read(CMD_VIAL_PREFIX, req)?
+    if resp[0] != 0u8 {
+        fail ViaError.Verification { reason: "Combo slot $idx rejected (status ${resp[0]})" }
+    }
+    VialComboEntry {
+        key1: resp[1].to_u16() | (resp[2].to_u16() << 8)
+        key2: resp[3].to_u16() | (resp[4].to_u16() << 8)
+        key3: resp[5].to_u16() | (resp[6].to_u16() << 8)
+        key4: resp[7].to_u16() | (resp[8].to_u16() << 8)
+        output: resp[9].to_u16() | (resp[10].to_u16() << 8)
+    }
+}
+
+pub fn ViaClient.write_combo(
+    mut c: ViaClient,
+    idx: u8,
+    entry: VialComboEntry,
+) needs { PlatformNative, std.sys.Clock } fails { ViaError } {
+    let payload: [u8; 13] = [
+        VIAL_DYNAMIC_ENTRY_OP,
+        DYNAMIC_VIAL_COMBO_SET,
+        idx,
+        (entry.key1 & 0xFFu16).to_u8(),
+        ((entry.key1 >> 8) & 0xFFu16).to_u8(),
+        (entry.key2 & 0xFFu16).to_u8(),
+        ((entry.key2 >> 8) & 0xFFu16).to_u8(),
+        (entry.key3 & 0xFFu16).to_u8(),
+        ((entry.key3 >> 8) & 0xFFu16).to_u8(),
+        (entry.key4 & 0xFFu16).to_u8(),
+        ((entry.key4 >> 8) & 0xFFu16).to_u8(),
+        (entry.output & 0xFFu16).to_u8(),
+        ((entry.output >> 8) & 0xFFu16).to_u8(),
+    ]
+    let _ = c.transport.transact(CMD_VIAL_PREFIX, payload)?
+}
+
+pub fn ViaClient.read_all_combos(mut c: ViaClient) -> Vec<VialComboEntry> needs { PlatformNative, std.sys.Clock } {
+    let out: Vec<VialComboEntry> = []
+    let i: u8 = 0u8
+    while i < c.combo_count {
+        let entry = try { c.read_combo(i)? } catch { _ => VialComboEntry.default() }
+        out.push(entry)
+        i += 1
+    }
+    out
+}
+
+// ── VIA RGB / Backlight Controls (Custom Value Channel) ─────────────────
+
+pub fn ViaClient.get_rgb_value(
+    mut c: ViaClient,
+    channel: u8,
+    value_id: u8,
+) -> Option<u8> needs { PlatformNative, std.sys.Clock } {
+    let req: [u8; 2] = [channel, value_id]
+    let resp = try {
+        c.transact_idempotent_read(CMD_CUSTOM_GET_VALUE, req)?
+    } catch {
+        _ => return .None
+    }
+    if resp[0] == 0xFFu8 {
+        return .None
+    }
+    .Some(resp[3])
+}
+
+pub fn ViaClient.set_rgb_value(
+    mut c: ViaClient,
+    channel: u8,
+    value_id: u8,
+    val: u8,
+) needs { PlatformNative, std.sys.Clock } fails { ViaError } {
+    let req: [u8; 3] = [channel, value_id, val]
+    let _ = c.transport.transact(CMD_CUSTOM_SET_VALUE, req)?
+    let save_req: [u8; 1] = [channel]
+    let _ = try { c.transport.transact(CMD_CUSTOM_SAVE, save_req)? } catch { _ => [0u8; 32] }
 }

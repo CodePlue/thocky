@@ -169,6 +169,8 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
         v.col("mf-page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             draw_topbar(s, mut v, c, width)
             draw_udev_banner(s, mut v, c)
+            draw_layout_mismatch_banner(s, mut v, c)
+            draw_vial_unlock_banner(s, mut v, c)
             draw_layer_trap_banner(s, mut v, c)
 
             let ws_box = ui.Box {
@@ -572,6 +574,131 @@ priv fn draw_layer_trap_banner(s: AppState, mut v: ui.View<Msg>, c: Palette) {
 
 // ── Left Pane: Interactive RP2040 Pad Grid ──────────────────────────────
 
+priv fn draw_layout_mismatch_banner(s: AppState, mut v: ui.View<Msg>, c: Palette) {
+    if !s.connection.is_via_or_vial() || !s.layout_mismatch_active || s.layout_mismatch_confirmed {
+        return
+    }
+    let banner_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(245u8, 158u8, 11u8, 0.12))
+        border: .Some(ui.Color.srgb(245u8, 158u8, 11u8, 0.45))
+        border_w: 1.0
+    })
+    v.row("layout-mismatch-banner", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 10.0
+        align: .Center
+        pad: ui.Insets.xy(16.0, 6.0)
+        style: banner_st
+    }) { mut v =>
+        let m_st = txt_style(mut v, 12.0, ui.FACE_SEMIBOLD, c.text)
+        v.text("lm-msg", "Unrecognized board layout — writes paused to avoid blind remaps. Import VIA JSON or confirm.", m_st)
+        v.spacer("lm-grow", .Fill, .Fixed { pt: 1.0 })
+        action_btn(mut v, "btn-lm-devices", "Import Layout", true, false, 32.0, c, Msg.OpenDevices)
+        ghost_btn(mut v, "btn-lm-confirm", "Unlock Writes", true, 32.0, c, Msg.ConfirmLayoutMismatch)
+    }
+}
+
+priv fn draw_vial_unlock_banner(s: AppState, mut v: ui.View<Msg>, c: Palette) {
+    if !s.connection.is_vial() || s.vial_unlock_status.unlocked {
+        return
+    }
+    let banner_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(239u8, 68u8, 68u8, 0.12))
+        border: .Some(ui.Color.srgb(239u8, 68u8, 68u8, 0.40))
+        border_w: 1.0
+    })
+    let coords: Vec<str> = []
+    for k in s.vial_unlock_status.keys {
+        coords.push("[${k.0},${k.1}]")
+    }
+    let keys_txt = if coords.is_empty() { "configured unlock keys".clone() } else { std.text.join(coords, " + ") }
+    let label = if s.vial_unlock_status.in_progress {
+        "Unlocking Vial board — hold $keys_txt now…"
+    } else {
+        "Vial security lock active — unlock using $keys_txt before editing macros/combos."
+    }
+    v.row("vial-unlock-banner", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 10.0
+        align: .Center
+        pad: ui.Insets.xy(16.0, 6.0)
+        style: banner_st
+    }) { mut v =>
+        let m_st = txt_style(mut v, 12.0, ui.FACE_SEMIBOLD, c.text)
+        v.text("vu-msg", label, m_st)
+        v.spacer("vu-grow", .Fill, .Fixed { pt: 1.0 })
+        if !s.vial_unlock_status.in_progress {
+            action_btn(mut v, "btn-vial-unlock", "Unlock Board", true, false, 32.0, c, Msg.StartVialUnlock)
+        }
+    }
+}
+
+priv fn draw_physical_layout_keys(
+    pl: thocky_core.PhysicalLayout,
+    layer: thocky_core.Layer,
+    s: AppState,
+    mut v: ui.View<Msg>,
+    c: Palette,
+    inner_w: f32,
+) {
+    // Compute proportional unit size so 60%, 65%, 75%, TKL, split/ergo, and macropads fit cleanly!
+    let unit_w = if pl.total_w > 0.5 { inner_w / pl.total_w } else { 42.0 }
+    let unit = if unit_w < 20.0 { 20.0 } else if unit_w > 64.0 { 64.0 } else { unit_w }
+    let gap: f32 = 3.0
+    let canvas_h = pl.total_h * unit + 8.0
+
+    v.stack("phys-kb-canvas", ui.Box {
+        w: .Fixed { pt: pl.total_w * unit + 4.0 }
+        h: .Fixed { pt: canvas_h }
+    }) { mut v =>
+        let ki: u64 = 0
+        for pk in pl.keys {
+            let entry = if ki < layer.keys.len() { layer.keys[ki].clone() } else { thocky_core.KeyEntry.empty() }
+            let is_sel = s.workspace.selected_target == thocky_core.SelectedTarget.Key { index: ki }
+            let is_pressed = s.pressed_keys.contains(ki)
+            let kw = pk.w * unit - gap
+            let kh = pk.h * unit - gap
+            let border_col = if is_pressed { c.emerald } else if is_sel { c.accent } else { c.border_strong }
+            let fill_col = if is_pressed {
+                ui.Color.srgb(34u8, 197u8, 94u8, 0.18)
+            } else if pk.is_encoder {
+                c.surface_alt
+            } else if is_sel {
+                c.keycap_hover
+            } else {
+                c.keycap
+            }
+            let cap_st = v.style(ui.Style {
+                bg: .Some(fill_col)
+                hover_bg: .Some(c.keycap_hover)
+                border: .Some(border_col)
+                hover_border: .Some(c.accent)
+                border_w: if is_sel || is_pressed { 2.0 } else { 1.0 }
+                radius: if pk.is_encoder { kh * 0.5 } else { 6.0 }
+                pad: ui.Insets.xy(3.0, 2.0)
+            })
+            let key_idx = ki
+            let pos_x = pk.x * unit
+            let pos_y = pk.y * unit
+            v.col("phys-k-$ki", ui.Box {
+                w: .Fixed { pt: kw }
+                h: .Fixed { pt: kh }
+                pad: ui.Insets { top: pos_y, right: 0.0, bottom: 0.0, left: pos_x }
+                align: .Center
+                style: cap_st
+            }) { mut v =>
+                v.on_click(Msg.SelectTarget { target: .Key { index: key_idx } })
+                let lbl = truncate_chars(entry.display_label(), if pk.w >= 1.5 { 8 } else { 4 })
+                let lbl_st = txt_style(mut v, if unit < 30.0 { 8.5 } else { 10.5 }, ui.FACE_BOLD, c.text)
+                v.text("phys-lbl-$ki", lbl, lbl_st)
+            }
+            ki += 1
+        }
+    }
+}
+
 priv fn draw_pad_chassis(s: AppState, mut v: ui.View<Msg>, c: Palette, panel_w: f32) {
     let layout = s.workspace.layout()
     let layer_idx = s.workspace.clamped_layer_idx()
@@ -600,12 +727,22 @@ priv fn draw_pad_chassis(s: AppState, mut v: ui.View<Msg>, c: Palette, panel_w: 
         // Header row
         v.row("pad-header", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
             let h_st = txt_style(mut v, 13.0, ui.FACE_SEMIBOLD, c.muted)
-            v.text("pad-layout-name", layout.short_name, h_st)
+            let header_title = match s.custom_physical_layout {
+                .Some(pl) => pl.name.clone()
+                .None => layout.short_name.clone()
+            }
+            v.text("pad-layout-name", header_title, h_st)
             v.spacer("pad-h-grow", .Fill, .Fixed { pt: 1.0 })
             if s.rx_flash_text is .Some(rx) {
                 let rx_st = txt_style(mut v, 12.0, ui.FACE_SEMIBOLD, c.emerald)
                 v.text("pad-rx-flash", rx, rx_st)
             }
+        }
+
+        // Render arbitrary full-keyboard physical layout (Vial auto-layout or imported VIA JSON)
+        if s.custom_physical_layout is .Some(pl) {
+            draw_physical_layout_keys(pl, layer, s, mut v, c, panel_w - 28.0)
+            return
         }
 
         // Optional rotary encoder row
@@ -2219,25 +2356,98 @@ priv fn draw_settings_body(s: AppState, mut v: ui.View<Msg>, c: Palette) {
             }
         }
 
+        // Optional RGB / Backlight controls (when supported by connected VIA v11+ board)
+        if s.rgb_brightness is .Some(br) {
+            let eff = s.rgb_effect ?? 0u8
+            v.row("set-rgb-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: row_st }) { mut v =>
+                let rt_st = txt_style(mut v, 13.0, ui.FACE_SEMIBOLD, c.text)
+                v.text("set-rgb-lbl", "RGB Lighting", rt_st)
+                v.spacer("set-rgb-sp", .Fill, .Fixed { pt: 1.0 })
+                let br_st = txt_style(mut v, 11.5, ui.FACE_MONO, c.muted)
+                v.text("set-rgb-br", "Bri $br", br_st)
+                ghost_btn(mut v, "btn-rgb-br-down", "−", false, 30.0, c, Msg.AdjustRgbBrightness { delta: -25 })
+                ghost_btn(mut v, "btn-rgb-br-up", "+", false, 30.0, c, Msg.AdjustRgbBrightness { delta: 25 })
+                let ef_st = txt_style(mut v, 11.5, ui.FACE_MONO, c.muted)
+                v.text("set-rgb-ef", "FX $eff", ef_st)
+                ghost_btn(mut v, "btn-rgb-ef-next", "Next FX", false, 30.0, c, Msg.AdjustRgbEffect { delta: 1 })
+            }
+        }
+
+        // Vial Combos summary (when connected to a Vial board with dynamic combos)
+        if !s.vial_combos.is_empty() {
+            v.row("set-combos-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: row_st }) { mut v =>
+                let active_c: u64 = 0
+                for cb in s.vial_combos {
+                    if cb.output != 0u16 { active_c += 1 }
+                }
+                let ct_st = txt_style(mut v, 12.5, ui.FACE_SEMIBOLD, c.text)
+                v.text("set-combos-lbl", "Vial Combos: $active_c / ${s.vial_combos.len()} active", ct_st)
+            }
+        }
+
+        // Per-App Active-Window Layer Auto-Switching Rules
+        v.col("set-app-rules-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: row_st }) { mut v =>
+            let ar_st = txt_style(mut v, 13.0, ui.FACE_SEMIBOLD, c.text)
+            v.text("set-ar-lbl", "Per-app auto-switch rules", ar_st)
+            let ri: u64 = 0
+            for rule in s.workspace.app_layer_rules {
+                let r_idx = ri
+                v.row("set-ar-item-$ri", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    let rt_st = txt_style(mut v, 11.5, ui.FACE_MONO, c.muted)
+                    v.text("set-ar-t-$ri", "${rule.app_pattern} → Layer ${rule.layer_idx}", rt_st)
+                    v.spacer("set-ar-sp-$ri", .Fill, .Fixed { pt: 1.0 })
+                    ghost_btn(mut v, "btn-ar-rm-$ri", "Remove", true, 26.0, c, Msg.RemoveAppLayerRule { idx: r_idx })
+                }
+                ri += 1
+            }
+            v.row("set-ar-add", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.field(
+                    "input-ar-app",
+                    "app name (e.g. code)",
+                    s.new_app_rule_app,
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: pfld_st },
+                ) { move text => Msg.SetNewAppRuleApp { text: move text } }
+                v.field(
+                    "input-ar-layer",
+                    "0",
+                    s.new_app_rule_layer,
+                    ui.FieldSpec { w: .Fixed { pt: 46.0 }, h: .Fixed { pt: 32.0 }, style: pfld_st },
+                ) { move text => Msg.SetNewAppRuleLayer { text: move text } }
+                action_btn(mut v, "btn-ar-add", "Add", false, false, 32.0, c, Msg.AddAppLayerRule)
+            }
+        }
+
+        // Windows UIPI elevated-window notice
+        if std.os.windows() {
+            let uipi_st = txt_style(mut v, 11.0, ui.FACE_REGULAR, c.muted)
+            v.text("set-uipi-note", "Note (Windows UIPI): host gestures cannot inject keys into elevated/admin windows unless the daemon also runs elevated.", uipi_st)
+        }
+
         // App Version & One-Click Updates
         v.row("set-update-row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: row_st }) { mut v =>
             v.col("set-upd-txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                 let t_st = txt_style(mut v, 13.0, ui.FACE_SEMIBOLD, c.text)
                 v.text("set-upd-t", "Thocky v${thocky_core.APP_VERSION}", t_st)
+                let upd_sub = match s.install_hint {
+                    .Some(h) => h.clone()
+                    .None => s.update_status_text.clone()
+                }
                 let s_st = txt_style(mut v, 11.5, ui.FACE_MONO, if s.available_update.is_some() { c.emerald } else { c.muted })
-                v.text("set-upd-s", s.update_status_text, s_st)
+                v.text("set-upd-s", upd_sub, s_st)
             }
             if s.available_update is .Some(rel) {
-                action_btn(
-                    mut v,
-                    "btn-settings-install-update",
-                    if s.update_in_progress { "Updating…" } else { "⬇ Update ${rel.tag_name}" },
-                    true,
-                    s.update_in_progress,
-                    36.0,
-                    c,
-                    Msg.InstallUpdate,
-                )
+                if s.install_hint.is_none() {
+                    action_btn(
+                        mut v,
+                        "btn-settings-install-update",
+                        if s.update_in_progress { "Updating…" } else { "⬇ Update ${rel.tag_name}" },
+                        true,
+                        s.update_in_progress,
+                        36.0,
+                        c,
+                        Msg.InstallUpdate,
+                    )
+                }
             } else {
                 ghost_btn(mut v, "btn-settings-check-update", "Check updates", false, 36.0, c, Msg.CheckForUpdates)
             }
@@ -2358,6 +2568,41 @@ priv fn draw_devices_body(s: AppState, mut v: ui.View<Msg>, c: Palette) {
             }
             if !uinput_ready && s.system_health.pkexec_available {
                 action_btn(mut v, "btn-dev-unlock", "Unlock now", false, false, 36.0, c, Msg.UnlockUdevPkexec)
+            }
+        }
+
+        // Import Custom VIA / Vial Layout (.json) & Restore Original Board Backup
+        let dfld_st = v.style(ui.Style {
+            bg: .Some(c.surface)
+            border: .Some(c.border_strong)
+            border_w: 1.0
+            color: .Some(c.text)
+            radius: 8.0
+            pad: ui.Insets.xy(10.0, 6.0)
+        })
+        v.col("dev-layout-import", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: item_st }) { mut v =>
+            let lt_st = txt_style(mut v, 12.5, ui.FACE_SEMIBOLD, c.text)
+            v.text("dev-lay-t", "Import VIA Layout (.json)", lt_st)
+            v.row("dev-lay-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.field(
+                    "input-via-layout-path",
+                    "/path/to/keyboard_via.json",
+                    s.via_layout_path_text,
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: dfld_st },
+                ) { move text => Msg.SetViaLayoutPath { text: move text } }
+                action_btn(mut v, "btn-import-via-layout", "Import", false, false, 34.0, c, Msg.ImportViaLayout)
+            }
+        }
+
+        if s.connection.is_via_or_vial() {
+            v.row("dev-backup-card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: item_st }) { mut v =>
+                v.col("dev-bak-info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    let bt_st = txt_style(mut v, 12.5, ui.FACE_SEMIBOLD, c.text)
+                    v.text("dev-bak-t", "Original board backup", bt_st)
+                    let bs_st = txt_style(mut v, 11.0, ui.FACE_REGULAR, c.muted)
+                    v.text("dev-bak-s", "Saved automatically on first connect.", bs_st)
+                }
+                ghost_btn(mut v, "btn-restore-backup", "Restore original", false, 34.0, c, Msg.RestoreInitialBackup)
             }
         }
 

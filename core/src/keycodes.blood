@@ -1113,3 +1113,49 @@ pub fn lookup_linux_evdev_key(code: u16) -> Option<(str, u16)> {
         _ => .None
     }
 }
+
+// ── Protocol-Aware Keycode Translation (VIA v9/v10/Vial v4/v5 ↔ VIA v11/v12) ──
+
+/// Translate a raw 16-bit QMK keycode read from firmware into Thocky's canonical v11/v12 space.
+/// Legacy VIA v9/v10 & Vial v4/v5 boards encode `QK_MACRO_0..15` at `0x5F12..0x5F21`
+/// (instead of `0x7700..0x770F`) and `QK_BOOT` at `0x5C00` (instead of `0x7C00`).
+pub fn wire_to_canonical_keycode(kc: u16, via_protocol: u16, vial_protocol: Option<u32>) -> u16 {
+    let is_legacy = via_protocol < 11u16 || match vial_protocol {
+        .Some(vp) => vp < 6u32
+        .None => false
+    }
+    if !is_legacy {
+        return kc
+    }
+    if kc >= 0x5F12u16 && kc <= 0x5F21u16 {
+        return 0x7700u16 + (kc - 0x5F12u16)
+    }
+    if kc == 0x5C00u16 {
+        return 0x7C00u16
+    }
+    if kc == 0x5C03u16 {
+        return 0x7C03u16
+    }
+    kc
+}
+
+/// Translate a canonical v11/v12 QMK keycode into the firmware's wire encoding before writing.
+pub fn canonical_to_wire_keycode(kc: u16, via_protocol: u16, vial_protocol: Option<u32>) -> u16 {
+    let is_legacy = via_protocol < 11u16 || match vial_protocol {
+        .Some(vp) => vp < 6u32
+        .None => false
+    }
+    if !is_legacy {
+        return kc
+    }
+    if kc >= 0x7700u16 && kc <= 0x770Fu16 {
+        return 0x5F12u16 + (kc - 0x7700u16)
+    }
+    if kc == 0x7C00u16 {
+        return 0x5C00u16
+    }
+    if kc == 0x7C03u16 {
+        return 0x5C03u16
+    }
+    kc
+}

@@ -196,9 +196,18 @@ test "workspace decode reports typed errors" {
 }
 
 test "file workspace store persists atomically" {
-    provide { std.sys.MemFs } {
-        let path = "/mem/thocky/state.json"
+    provide { std.sys.Host } {
+        let base = if std.os.windows() {
+            let tmp = std.sys.Env.var("TEMP") ?? "C:\\Temp"
+            std.path.join_in(std.path.PathFlavor.Windows, tmp, "thocky_atomic_test_${std.sys.Process.pid()}")
+        } else {
+            "/tmp/thocky_atomic_test_${std.sys.Process.pid()}"
+        }
+        let sep = if std.os.windows() { "\\" } else { "/" }
+        let path = "${base}${sep}state.json"
         let store = FileWorkspaceStore.new(path)
+        let _ = try { std.sys.Fs.remove(path)? } catch { _ => {} }
+        let _ = try { std.sys.Fs.remove("${path}.bak")? } catch { _ => {} }
         assert store.load()?.is_none()
 
         let ws = WorkspaceState.default()
@@ -212,6 +221,8 @@ test "file workspace store persists atomically" {
             .Some(w) => assert w.active_layer_idx == 1
             .None => assert false
         }
+        let _ = try { std.sys.Fs.remove(path)? } catch { _ => {} }
+        let _ = try { std.sys.Fs.remove("${path}.bak")? } catch { _ => {} }
     }
 }
 
@@ -429,7 +440,7 @@ test "macro executor always releases held keys when a step fails" {
     provide { std.sys.Host, PlatformNative } {
         let rec = RecordingExecutor.new()
         rec.fail_on_call = .Some(2)
-        let exec = ActionExecutor.Recording { rec: move rec }
+        let exec = ActionExecutor.Recording { rec: move rec, held_keys: Set.new() }
 
         let macros: Vec<ViaMacroSlot> = [
             ViaMacroSlot {
@@ -482,7 +493,7 @@ test "hardware controller auto connects writes verified keycode and executes hos
             AppConfig.default(),
             DeviceDiscovery.Fake { scan: move scan },
             ViaTransportFactory.FakeMock { template: MockVial.new(2, 5, 3, false) },
-            ActionExecutor.Recording { rec: RecordingExecutor.new() },
+            ActionExecutor.Recording { rec: RecordingExecutor.new(), held_keys: Set.new() },
             DiagnosticLogger.noop(),
         )
 
@@ -740,7 +751,7 @@ test "named macro slots survive json roundtrip and hardware test action fires im
             AppConfig.default(),
             DeviceDiscovery.Fake { scan: HardwareScan.empty() },
             ViaTransportFactory.FakeMock { template: MockVial.new(1, 5, 3, false) },
-            ActionExecutor.Recording { rec: RecordingExecutor.new() },
+            ActionExecutor.Recording { rec: RecordingExecutor.new(), held_keys: Set.new() },
             DiagnosticLogger.noop(),
         )
         let events: Vec<HardwareEvent> = []
@@ -778,7 +789,7 @@ test "hardware controller keep tap suppresses tap replay and disconnects cleanly
             AppConfig.default(),
             DeviceDiscovery.Fake { scan: move scan },
             ViaTransportFactory.FakeMock { template: MockVial.new(2, 5, 3, false) },
-            ActionExecutor.Recording { rec: RecordingExecutor.new() },
+            ActionExecutor.Recording { rec: RecordingExecutor.new(), held_keys: Set.new() },
             DiagnosticLogger.noop(),
         )
 
@@ -948,7 +959,7 @@ test "hardware controller auto connects windows hid device path cleanly" {
             AppConfig.default(),
             DeviceDiscovery.Fake { scan: move scan },
             ViaTransportFactory.FakeMock { template: MockVial.new(2, 5, 3, true) },
-            ActionExecutor.Recording { rec: RecordingExecutor.new() },
+            ActionExecutor.Recording { rec: RecordingExecutor.new(), held_keys: Set.new() },
             DiagnosticLogger.noop(),
         )
 
@@ -976,7 +987,7 @@ test "windows raw input enumeration parsing and mouse movement execution" {
     assert evs[0].path.contains("VID_239A")
 
     provide { std.sys.Host, PlatformNative } {
-        let exec = ActionExecutor.Recording { rec: RecordingExecutor.new() }
+        let exec = ActionExecutor.Recording { rec: RecordingExecutor.new(), held_keys: Set.new() }
         execute_gesture_action(mut exec, GestureAction.new("Mouse Up", 0x00CDu16, []), false, [])?
         execute_gesture_action(mut exec, GestureAction.new("Mouse Right", 0x00D0u16, []), false, [])?
         execute_gesture_action(mut exec, GestureAction.new("Mouse Back", 0x00D4u16, []), false, [])?
@@ -1038,12 +1049,12 @@ test "native path parent handles windows backslash and nested directory creation
 }
 
 test "semver comparison github release parsing and sha256 verification" {
-    assert is_newer_version("0.3.0", "v0.3.1")
-    assert is_newer_version("0.3.0", "0.4.0")
-    assert is_newer_version("0.3.0", "1.0.0")
-    assert !is_newer_version("0.3.0", "v0.3.0")
-    assert !is_newer_version("0.3.1", "0.3.0")
-    assert !is_newer_version("0.3.0", "not-a-version")
+    assert is_newer_version("0.4.0", "v0.4.1")
+    assert is_newer_version("0.4.0", "0.5.0")
+    assert is_newer_version("0.4.0", "1.0.0")
+    assert !is_newer_version("0.4.0", "v0.4.0")
+    assert !is_newer_version("0.4.1", "0.4.0")
+    assert !is_newer_version("0.4.0", "not-a-version")
 
     let sample_json = """
 {
@@ -1101,4 +1112,196 @@ test "config multi-user pid cache dir and update opt-out" {
     assert cfg.cache_dir == .Some("/home/testuser/.cache/thocky")
     assert cfg.gui_pid_path == "/tmp/thocky-gui-testuser.pid"
     assert !cfg.check_updates
+}
+
+test "v0.4 updater fail-closed sha256 manifest parser and install channel" {
+    let manifest = """
+{
+  "version": "0.5.0",
+  "tag_name": "v0.5.0",
+  "html_url": "https://github.com/CodePlue/thocky/releases/tag/v0.5.0",
+  "assets": {
+    "thocky-windows-x64.exe": {
+      "url": "https://github.com/CodePlue/thocky/releases/download/v0.5.0/thocky-windows-x64.exe",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "thocky-linux-x64": {
+      "url": "https://github.com/CodePlue/thocky/releases/download/v0.5.0/thocky-linux-x64",
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  }
+}
+"""
+    let win_rel = parse_latest_manifest_json(manifest, true)
+    assert win_rel is .Some(r)
+        && r.version == "0.5.0"
+        && r.asset_sha256 == .Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let lin_rel = parse_latest_manifest_json(manifest, false)
+    assert lin_rel is .Some(r)
+        && r.asset_sha256 == .Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+
+    // Fail-closed SHA-256 verification
+    let good_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert verify_sha256_fail_closed(.Some(good_hash.clone()), .Some(good_hash.clone()), "app").is_ok()
+    assert verify_sha256_fail_closed(.None, .Some(good_hash.clone()), "app").is_err()
+    assert verify_sha256_fail_closed(.Some(good_hash.clone()), .None, "app").is_err()
+    assert verify_sha256_fail_closed(.Some(good_hash.clone()), .Some("deadbeef"), "app").is_err()
+
+    // Install channel detection
+    assert detect_install_channel("/usr/bin/thocky") == .PackageManaged
+    assert detect_install_channel("/opt/thocky/thocky") == .PackageManaged
+    assert detect_install_channel("/nix/store/abc-thocky/bin/thocky") == .PackageManaged
+    assert detect_install_channel("C:\\Program Files\\Thocky\\thocky.exe") == .PackageManaged
+    assert detect_install_channel("/home/user/.local/bin/thocky") == .UserManaged
+}
+
+test "v0.4 held key tracking always releases all held modifiers" {
+    provide { std.sys.Host, PlatformNative } {
+        let exec = ActionExecutor.Recording { rec: RecordingExecutor.new(), held_keys: Set.new() }
+        exec.send_key_down(29u16)? // LCtrl
+        exec.send_key_down(42u16)? // LShift
+        assert exec.held_count() == 2
+        exec.release_all_held()
+        assert exec.held_count() == 0
+        match exec {
+            .Recording { rec, .. } => {
+                // 2 key-downs + 2 key-ups
+                assert rec.commands.len() == 4
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "v0.4 durable backup corrupt recovery and board backup roundtrip" {
+    provide { std.sys.Host } {
+        let base = if std.os.windows() {
+            let tmp = std.sys.Env.var("TEMP") ?? "C:\\Temp"
+            std.path.join_in(std.path.PathFlavor.Windows, tmp, "thocky_bak_test_${std.sys.Process.pid()}")
+        } else {
+            "/tmp/thocky_bak_test_${std.sys.Process.pid()}"
+        }
+        let sep = if std.os.windows() { "\\" } else { "/" }
+        let path = "${base}${sep}state.json"
+        let _ = try { std.sys.Fs.remove(path)? } catch { _ => {} }
+        let _ = try { std.sys.Fs.remove("${path}.bak")? } catch { _ => {} }
+        let _ = try { std.sys.Fs.remove(board_backup_path(path, 0x239Au16, 0x0108u16))? } catch { _ => {} }
+
+        let store = FileWorkspaceStore.new(path)
+        let ws = WorkspaceState.default()
+        ws.active_layer_idx = 0
+        store.save(ws)?
+        ws.active_layer_idx = 2
+        store.save(ws)?
+        assert std.sys.Fs.exists("${path}.bak")?
+
+        // Corrupt primary file -> load_with_recovery must restore from .bak
+        std.sys.Fs.write(path, std.bytes.of_str("{broken json"))?
+        let (rec_opt, note_opt) = store.load_with_recovery()
+        assert note_opt.is_some()
+        assert rec_opt is .Some(recovered) && recovered.active_layer_idx == 0
+
+        // Initial board backup save-once + reload
+        let bak = BoardBackup {
+            vid: 0x239Au16
+            pid: 0x0108u16
+            product_name: "Adafruit MacroPad"
+            layers: [[0x0004u16, 0x0005u16, 0x0006u16]]
+            encoders: [(0x00A9u16, 0x00AAu16)]
+        }
+        assert save_initial_board_backup_if_missing(path, bak.clone())
+        assert !save_initial_board_backup_if_missing(path, bak)
+        let loaded_bak = load_initial_board_backup(path, 0x239Au16, 0x0108u16)
+        assert loaded_bak is .Some(lb) && lb.layers[0].len() == 3 && lb.encoders[0].0 == 0x00A9u16
+
+        let _ = try { std.sys.Fs.remove("${path}.bak")? } catch { _ => {} }
+        let _ = try { std.sys.Fs.remove(board_backup_path(path, 0x239Au16, 0x0108u16))? } catch { _ => {} }
+    }
+}
+
+test "v0.4 protocol keycode translation dynamic matrix stride vial combos and unlock" {
+    // Legacy VIA v9/v10 macro keycode translation
+    assert wire_to_canonical_keycode(0x5F12u16, 10u16, .None) == 0x7700u16
+    assert canonical_to_wire_keycode(0x7703u16, 10u16, .None) == 0x5F15u16
+    assert wire_to_canonical_keycode(0x7700u16, 12u16, .Some(6u32)) == 0x7700u16
+    assert canonical_to_wire_keycode(0x7C00u16, 9u16, .None) == 0x5C00u16
+
+    provide { std.sys.Host, PlatformNative } {
+        // Dynamic matrix stride for a 16-column keyboard (2 bytes per row)
+        let mock = MockVial.new(2, 4, 16, true)
+        mock.matrix_rows = [0x01u8, 0x00u8, 0x00u8, 0x04u8, 0u8, 0u8, 0u8, 0u8]
+        mock.vial_unlocked = false
+        mock.vial_unlock_keys = [(0u8, 0u8), (0u8, 1u8)]
+        let client = ViaClient.new(ViaTransport.Mock { inner: move mock })
+        let info = client.probe("/dev/hidraw0", "Wide 65%")?
+        assert info.is_vial()
+        assert !info.unlocked
+        assert info.combo_count == 4u8
+
+        // Row 0 col 8 (0x0100 big-endian) and Row 1 col 2 (0x0004 big-endian)
+        let pressed = client.get_switch_matrix_state(4, 16)?
+        assert pressed.len() == 2
+        assert pressed[0] == (0, 8)
+        assert pressed[1] == (1, 2)
+
+        // Vial native encoder write + readback
+        assert client.set_encoder_verified(0u8, 0u8, true, 0x00BDu16)? == 0x00BDu16
+
+        // Flash-wear deduplication skips redundant write
+        assert !client.set_keycode_if_changed(0u8, 0u8, 0u8, 0x0004u16)?
+        assert client.set_keycode_if_changed(0u8, 0u8, 0u8, 0x0005u16)?
+
+        // Vial combo round-trip
+        let cb = VialComboEntry { key1: 0x0004u16, key2: 0x0016u16, key3: 0u16, key4: 0u16, output: 0x0029u16 }
+        client.write_combo(0u8, cb)?
+        let rb = client.read_combo(0u8)?
+        assert rb == cb
+
+        // Vial unlock status
+        let ustat = client.get_unlock_status()?
+        assert !ustat.unlocked
+        assert ustat.keys.len() == 2
+
+        // RGB custom value round-trip
+        client.set_rgb_value(CHANNEL_RGB_MATRIX, RGB_VAL_BRIGHTNESS, 200u8)?
+        assert client.get_rgb_value(CHANNEL_RGB_MATRIX, RGB_VAL_BRIGHTNESS) == .Some(200u8)
+    }
+}
+
+test "v0.4 via kle physical layout parser and per-device profiles" {
+    let via_json = """
+{
+  "name": "Test 65% ANSI",
+  "matrix": { "rows": 5, "cols": 15 },
+  "layouts": {
+    "labels": ["Split Backspace"],
+    "keymap": [
+      ["0,0", "0,1", { "w": 1.5 }, "0,2", { "x": 0.5 }, "0,3\\n\\n\\n\\n\\n\\n\\n\\n\\ne"],
+      [{ "h": 2.0 }, "1,0", "1,1", "1,2\\n\\n\\n0,1"]
+    ]
+  }
+}
+"""
+    let pl_opt = parse_via_layout_json(via_json)
+    assert pl_opt is .Some(pl)
+        && pl.name == "Test 65% ANSI"
+        && pl.matrix_rows == 5
+        && pl.matrix_cols == 15
+        && pl.keys.len() == 6
+        && pl.keys[2].w == 1.5
+        && pl.keys[3].is_encoder
+        && pl.keys[4].h == 2.0
+        && pl.layout_options_count == 1
+
+    // Per-device profile save/restore & JSON round-trip
+    let ws = WorkspaceState.default()
+    ws.active_layer_idx = 1
+    ws.save_device_profile("239A:0108")
+    ws.active_layer_idx = 0
+    ws.app_layer_rules.push(AppLayerRule { app_pattern: "code", layer_idx: 2 })
+    let json = ws.to_json_pretty()
+    let reloaded = WorkspaceState.from_json_str(json)?
+    assert reloaded.match_app_layer("VS Code") == .Some(2)
+    assert reloaded.load_device_profile("239A:0108")
+    assert reloaded.active_layer_idx == 1
 }

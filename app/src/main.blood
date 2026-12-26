@@ -13,11 +13,12 @@ pub fn main() -> u8 {
             logger.log("config warning (${err.describe()}) — using defaults")
         }
 
-        // Parse CLI modes (`--daemon`, `--install`, `--uninstall`, `--install-udev`, `--check-update`, `--update`, `--version`)
+        // Parse CLI modes (`--daemon`, `--install`, `--uninstall`, `--rollback`, `--install-udev`, `--check-update`, `--update`, `--version`)
         let daemon_mode = false
         let install_udev = false
         let install_mode = false
         let uninstall_mode = false
+        let rollback_mode = false
         let check_update_mode = false
         let apply_update_mode = false
         let version_mode = false
@@ -33,6 +34,8 @@ pub fn main() -> u8 {
                 install_mode = true
             } else if arg == "--uninstall" {
                 uninstall_mode = true
+            } else if arg == "--rollback" {
+                rollback_mode = true
             } else if arg == "--check-update" {
                 check_update_mode = true
             } else if arg == "--update" {
@@ -85,6 +88,15 @@ pub fn main() -> u8 {
                 }
             }
         }
+        if rollback_mode {
+            return if thocky_core.PlatformNative.rollback_binary() == 0 {
+                out_line("Rolled back Thocky to the previous binary (.old).")
+                0u8
+            } else {
+                out_line("No previous binary backup (.old) found to roll back to.")
+                1u8
+            }
+        }
         if check_update_mode {
             return match thocky_core.check_for_update(thocky_core.APP_VERSION) {
                 .UpToDate { current } => {
@@ -128,8 +140,12 @@ pub fn main() -> u8 {
             return 0u8
         }
 
-        // Clean up any leftover `.old` executable from a previous in-place Windows update.
-        thocky_core.PlatformNative.cleanup_old_binary()
+        // Single-instance GUI lock so launching twice never opens two competing HID sessions.
+        if scene_name.is_none() && thocky_core.PlatformNative.gui_acquire_lock() == 0 {
+            out_line("Thocky is already running.")
+            return 0u8
+        }
+        defer thocky_core.PlatformNative.gui_release_lock()
 
         // On Windows, detach an auto-created dedicated console window so Explorer/Start Menu
         // launches don't leave a blank terminal window behind the native GUI.
@@ -146,10 +162,13 @@ pub fn main() -> u8 {
         thocky_core.write_gui_pid(pid_path)
         defer thocky_core.remove_gui_pid(pid_path)
 
-        // If the background gesture daemon is currently running on Windows, give it one poll
-        // cycle to observe the GUI PID file and release the HID handle before we connect.
-        if scene_name.is_none() && std.os.windows() && thocky_core.PlatformNative.daemon_is_running() == 1 {
-            std.sys.Clock.sleep(std.time.millis(200))
+        // Ensure background gesture daemon releases the HID handle cleanly before GUI connects.
+        if scene_name.is_none() && thocky_core.PlatformNative.daemon_is_running() == 1 {
+            if std.os.linux() {
+                let _ = thocky_core.PlatformNative.daemon_stop()
+            } else {
+                std.sys.Clock.sleep(std.time.millis(250))
+            }
         }
 
         let is_scene = scene_name.is_some()
@@ -164,8 +183,8 @@ pub fn main() -> u8 {
 
         let spec = ui.app.WindowSpec {
             kind: ui.app.WindowKind.Standard {
-                initial_size: ui.app.Size.new(1180.0, 820.0)
-                min: .Some(ui.app.Size.new(700.0, 580.0))
+                initial_size: ui.app.Size.new(1120.0, 660.0)
+                min: .Some(ui.app.Size.new(680.0, 520.0))
             }
             theme: .Dark
         }

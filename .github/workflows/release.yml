@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.3.0)"
+        description: "Release tag (e.g. v0.4.0)"
         required: true
 
 permissions:
@@ -43,6 +43,33 @@ jobs:
           blood build thocky_app.main --release -o dist\thocky-windows-x64.exe
           blood build thocky_core.main --release -o dist\thocky-daemon-windows-x64.exe
 
+      - name: Stamp Icon & Version Metadata onto Windows EXEs
+        shell: pwsh
+        run: |
+          $tag = if ("${{ inputs.tag }}") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $ver = $tag.TrimStart("v")
+          $rcedit = Join-Path $env:RUNNER_TEMP "rcedit-x64.exe"
+          Invoke-WebRequest -Uri "https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe" -OutFile $rcedit
+          & $rcedit dist\thocky-windows-x64.exe `
+            --set-icon assets\icons\thocky.ico `
+            --set-file-version "$ver.0" `
+            --set-product-version "$ver" `
+            --set-version-string "ProductName" "Thocky" `
+            --set-version-string "FileDescription" "Thocky - Modern, ergonomic native VIA & Vial studio" `
+            --set-version-string "CompanyName" "Thocky Contributors" `
+            --set-version-string "OriginalFilename" "thocky.exe"
+          & $rcedit dist\thocky-daemon-windows-x64.exe `
+            --set-icon assets\icons\thocky.ico `
+            --set-file-version "$ver.0" `
+            --set-product-version "$ver" `
+            --set-version-string "ProductName" "Thocky" `
+            --set-version-string "FileDescription" "Thocky Background Gesture Daemon" `
+            --set-version-string "CompanyName" "Thocky Contributors" `
+            --set-version-string "OriginalFilename" "thocky-daemon.exe"
+          $vi = (Get-Item dist\thocky-windows-x64.exe).VersionInfo
+          if ($vi.ProductName -ne "Thocky") { throw "Version stamping failed on thocky-windows-x64.exe" }
+          Write-Host "Verified stamped metadata: $($vi.ProductName) $($vi.ProductVersion)"
+
       - name: Build Windows Per-User Installer (Inno Setup)
         shell: pwsh
         run: |
@@ -59,10 +86,19 @@ jobs:
             dist/Thocky-Setup-x64.exe
 
   build-linux:
-    name: Build Linux x64
-    runs-on: ubuntu-latest
+    name: Build Linux x64 (Ubuntu 22.04 / glibc 2.35)
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install Linux desktop dev dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig1-dev libdbus-1-dev \
+            clang lld
 
       - name: Install Blood toolchain
         shell: bash
@@ -76,18 +112,28 @@ jobs:
       - name: Fetch Blood packages
         run: blood pkg fetch
 
-      - name: Build Thocky Linux Daemon (and GUI when pkg/ui Linux links)
+      - name: Build Thocky Linux Daemon (and GUI only when display libs actually link)
         shell: bash
         run: |
           mkdir -p dist
           blood build thocky_core.main --release -o dist/thocky-daemon-linux-x64
+          ldd dist/thocky-daemon-linux-x64 || true
+
           if blood build thocky_app.main --release -o dist/thocky-linux-x64; then
-            TAG="${{ inputs.tag || github.ref_name }}"
-            VER="${TAG#v}"
-            chmod +x packaging/linux/build-deb.sh
-            ./packaging/linux/build-deb.sh dist/thocky-linux-x64 "$VER" amd64
+            echo "=== ldd dist/thocky-linux-x64 ==="
+            ldd dist/thocky-linux-x64 || true
+            if ldd dist/thocky-linux-x64 | grep -qE "libwayland-client|libxcb|libxkbcommon|libwgpu"; then
+              TAG="${{ inputs.tag || github.ref_name }}"
+              VER="${TAG#v}"
+              chmod +x packaging/linux/build-deb.sh
+              ./packaging/linux/build-deb.sh dist/thocky-linux-x64 "$VER" amd64
+            else
+              echo "::warning::Built Linux GUI binary is a headless stub (missing display libs) — removing so users never download a broken binary."
+              rm -f dist/thocky-linux-x64 dist/*.deb
+            fi
           else
-            echo "Note: Linux GUI binary skipped on this Blood toolchain; publishing daemon binary."
+            echo "::notice::Linux GUI build skipped on Blood ${BLOOD_VERSION} (pkg/ui inline asm flag); publishing thocky-daemon-linux-x64 only."
+            rm -f dist/thocky-linux-x64 dist/*.deb
           fi
 
       - uses: actions/upload-artifact@v4
@@ -96,7 +142,7 @@ jobs:
           path: dist/*
 
   publish:
-    name: Publish GitHub Release
+    name: Publish GitHub Release & Static Update Manifest
     needs: [build-windows, build-linux]
     runs-on: ubuntu-latest
     steps:
@@ -107,9 +153,38 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
-        working-directory: release-assets
-        run: sha256sum * > SHA256SUMS.txt
+      - name: Generate SHA256SUMS.txt & latest.json manifest
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          python3 - "$TAG" "$VER" <<'PY'
+          import hashlib, json, os, sys
+          tag, ver = sys.argv[1], sys.argv[2]
+          repo = "CodePlue/thocky"
+          assets = {}
+          for fn in sorted(os.listdir(".")):
+              if fn == "latest.json":
+                  continue
+              with open(fn, "rb") as f:
+                  sha = hashlib.sha256(f.read()).hexdigest()
+              assets[fn] = {
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{fn}",
+                  "sha256": sha,
+              }
+          manifest = {
+              "version": ver,
+              "tag_name": tag,
+              "html_url": f"https://github.com/{repo}/releases/tag/{tag}",
+              "assets": assets,
+          }
+          with open("latest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+          print(json.dumps(manifest, indent=2))
+          PY
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -118,3 +193,16 @@ jobs:
           name: Thocky ${{ inputs.tag || github.ref_name }}
           generate_release_notes: true
           files: release-assets/*
+
+      - name: Update static docs/latest.json for rate-limit-free auto-updates
+        shell: bash
+        run: |
+          cp release-assets/latest.json docs/latest.json
+          git config user.name "CodePlue"
+          git config user.email "CodePlue@users.noreply.github.com"
+          git add docs/latest.json
+          if ! git diff --cached --quiet; then
+            TAG="${{ inputs.tag || github.ref_name }}"
+            git commit -m "chore(release): update docs/latest.json for ${TAG}"
+            git push origin HEAD:main || true
+          fi

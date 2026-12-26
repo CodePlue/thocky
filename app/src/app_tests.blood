@@ -180,7 +180,7 @@ test "app only is explicit and removing extra gesture restores native key" {
             thocky_core.AppConfig.default(),
             thocky_core.DeviceDiscovery.Fake { scan: move scan },
             thocky_core.ViaTransportFactory.FakeMock { template: thocky_core.MockVial.new(2, 5, 3, false) },
-            thocky_core.ActionExecutor.Recording { rec: thocky_core.RecordingExecutor.new() },
+            thocky_core.ActionExecutor.Recording { rec: thocky_core.RecordingExecutor.new(), held_keys: Set.new() },
             thocky_core.DiagnosticLogger.noop(),
         )
         let s = AppState.from_workspace(
@@ -328,8 +328,13 @@ test "onboard bindings and app modes survive reconnect and clear on external rem
         layers: [move flat]
         encoders: [(0x00A9u16, 0x00AAu16)]
         tap_dances: []
+        combos: []
         macro_buf: .None
         macro_count: 16
+        definition_json: .None
+        unlock_status: thocky_core.VialUnlockStatus.unlocked_default()
+        rgb_brightness: .None
+        rgb_effect: .None
     }
     s.apply_hardware_event(
         thocky_core.HardwareEvent.ViaConnected {
@@ -358,8 +363,13 @@ test "onboard bindings and app modes survive reconnect and clear on external rem
         layers: [flat_copy]
         encoders: [(0x00A9u16, 0x00AAu16)]
         tap_dances: []
+        combos: []
         macro_buf: .None
         macro_count: 16
+        definition_json: .None
+        unlock_status: thocky_core.VialUnlockStatus.unlocked_default()
+        rgb_brightness: .None
+        rgb_effect: .None
     }
     s.apply_hardware_event(
         thocky_core.HardwareEvent.ViaStateReloaded {
@@ -379,8 +389,13 @@ test "onboard bindings and app modes survive reconnect and clear on external rem
         layers: [flat_b]
         encoders: [(0x00A9u16, 0x00AAu16)]
         tap_dances: []
+        combos: []
         macro_buf: .None
         macro_count: 16
+        definition_json: .None
+        unlock_status: thocky_core.VialUnlockStatus.unlocked_default()
+        rgb_brightness: .None
+        rgb_effect: .None
     }
     s.apply_hardware_event(
         thocky_core.HardwareEvent.ViaStateReloaded {
@@ -498,8 +513,13 @@ test "live hold duration meter and eeprom budget and vid pid auto layout" {
         layers: [move flat9]
         encoders: [(0x00A9u16, 0x00AAu16)]
         tap_dances: []
+        combos: []
         macro_buf: .None
         macro_count: 16
+        definition_json: .None
+        unlock_status: thocky_core.VialUnlockStatus.unlocked_default()
+        rgb_brightness: .None
+        rgb_effect: .None
     }
     s.apply_hardware_event(
         thocky_core.HardwareEvent.ViaConnected {
@@ -544,4 +564,69 @@ test "native app delight features starter packs match press layer trap and toast
     let _ = update_ui(mut s, Msg.AddLayerReturn { layer_idx: 1 }, mut cmds)
     assert s.layer_trap.is_none()
     assert thocky_core.find_layer_trap_target(s.workspace, 0x5201u16).is_none()
+}
+
+test "v0.4 layout mismatch guard rgb controls and per app layer rules" {
+    let s = AppState.default()
+    let cmds = ui.Cmds.new<Msg>()
+
+    // Unrecognized board triggers read-only safety guard until confirmed or layout imported
+    let unk_info = thocky_core.ViaProbeInfo {
+        path: "/dev/hidraw9"
+        product_name: "Custom 65% Board"
+        vid: 0x1234u16
+        pid: 0x5678u16
+        protocol_version: 12u16
+        layer_count: 2
+        macro_count: 16
+        macro_buffer_size: 256
+        vial_protocol: .None
+        tap_dance_count: 0u8
+    }
+    let flat_u: Vec<u16> = [0x0004u16, 0x0005u16, 0x0006u16, 0x0007u16]
+    let dump_u = thocky_core.ViaStateDump {
+        layers: [move flat_u]
+        encoders: [(0x00A9u16, 0x00AAu16)]
+        tap_dances: []
+        combos: []
+        macro_buf: .None
+        macro_count: 16
+        definition_json: .None
+        unlock_status: thocky_core.VialUnlockStatus.unlocked_default()
+        rgb_brightness: .Some(120u8)
+        rgb_effect: .Some(3u8)
+    }
+    s.apply_hardware_event(
+        thocky_core.HardwareEvent.ViaConnected {
+            info: move unk_info
+            dump: move dump_u
+            notice: "Connected"
+        },
+        mut cmds,
+    )
+    assert s.layout_mismatch_active
+    assert !s.layout_mismatch_confirmed
+    assert s.rgb_brightness == .Some(120u8)
+
+    // Blind write must be blocked while guard is active
+    let q_before = s.pending_hw_cmds.len()
+    s.push_selected_target_to_hw()
+    assert s.pending_hw_cmds.len() == q_before
+
+    // Confirming unlocks writes
+    let _ = update_ui(mut s, Msg.ConfirmLayoutMismatch, mut cmds)
+    assert s.layout_mismatch_confirmed
+
+    // RGB brightness clamp & command queue
+    let _ = update_ui(mut s, Msg.AdjustRgbBrightness { delta: 30 }, mut cmds)
+    assert s.rgb_brightness == .Some(150u8)
+
+    // Per-app active window layer auto-switch rule add/match/remove
+    let _ = update_ui(mut s, Msg.SetNewAppRuleApp { text: "blender" }, mut cmds)
+    let _ = update_ui(mut s, Msg.SetNewAppRuleLayer { text: "0" }, mut cmds)
+    let _ = update_ui(mut s, Msg.AddAppLayerRule, mut cmds)
+    assert s.workspace.match_app_layer("Blender-4.2") == .Some(0)
+    assert s.workspace.match_app_layer("firefox").is_none()
+    let _ = update_ui(mut s, Msg.RemoveAppLayerRule { idx: 0 }, mut cmds)
+    assert s.workspace.app_layer_rules.is_empty()
 }

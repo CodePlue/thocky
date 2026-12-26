@@ -1,10 +1,11 @@
 namespace thocky_core
 
 pub const APP_NAME: str = "Thocky"
-pub const APP_VERSION: str = "0.3.0"
+pub const APP_VERSION: str = "0.4.0"
 pub const APP_ID: str = "io.github.codeplue.Thocky"
 pub const GITHUB_REPO: str = "CodePlue/thocky"
 pub const GITHUB_URL: str = "https://github.com/CodePlue/thocky"
+pub const LATEST_MANIFEST_URL: str = "https://codeplue.github.io/thocky/latest.json"
 
 /// Validated, immutable runtime configuration for Thocky GUI & `--daemon`.
 @derive(Eq)
@@ -375,6 +376,28 @@ pub fn native_path_parent(path: str) -> Option<str> {
     match move parent_opt {
         .Some(dir) if !dir.is_empty() => .Some(move dir)
         _ => .None
+    }
+}
+
+/// Return legacy MacroForge `state.json` path (for seamless one-time migration into Thocky).
+pub fn legacy_state_path_for_os(is_windows: bool) -> Option<str> needs { std.sys.Env } {
+    let flavor = if is_windows { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
+    if is_windows {
+        if non_empty_opt(std.sys.Env.var("APPDATA")) is .Some(d) {
+            return .Some(std.path.join_in(flavor, d, "MacroForge\\state.json"))
+        }
+        if non_empty_opt(std.sys.Env.var("USERPROFILE")) is .Some(u) {
+            return .Some(std.path.join_in(flavor, u, "AppData\\Roaming\\MacroForge\\state.json"))
+        }
+        .None
+    } else {
+        if non_empty_opt(std.sys.Env.var("XDG_CONFIG_HOME")) is .Some(d) {
+            return .Some(std.path.join_in(flavor, d, "macroforge/state.json"))
+        }
+        if non_empty_opt(std.sys.Env.var("HOME")) is .Some(h) {
+            return .Some(std.path.join_in(flavor, h, ".config/macroforge/state.json"))
+        }
+        .None
     }
 }
 

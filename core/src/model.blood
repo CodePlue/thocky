@@ -478,6 +478,59 @@ pub fn suggest_layout_for_device(vid: u16, pid: u16, product_name: str) -> Optio
     .None
 }
 
+/// One physical key or encoder cap parsed from a VIA/Vial KLE keyboard definition JSON.
+@derive(Eq)
+pub struct PhysicalKeyDef {
+    pub row: u64
+    pub col: u64
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub is_encoder: bool = false
+    pub encoder_id: u8 = 0u8
+}
+
+/// Arbitrary physical keyboard layout (60%, 65%, 75%, TKL, split/ergo, macropads)
+/// parsed from Vial `GET_DEFINITION` or user-imported VIA JSON.
+@derive(Eq)
+pub struct PhysicalLayout {
+    pub name: str
+    pub matrix_rows: u64
+    pub matrix_cols: u64
+    pub keys: Vec<PhysicalKeyDef>
+    pub total_w: f32
+    pub total_h: f32
+    pub layout_options_count: u64 = 0
+}
+
+/// Optional per-app foreground-window layer auto-switching rule.
+@derive(Eq)
+pub struct AppLayerRule {
+    pub app_pattern: str
+    pub layer_idx: u64
+}
+
+/// Per-device saved profile snapshot keyed by `VID:PID` or Vial UID inside `state.json`.
+@derive(Eq)
+pub struct DeviceProfile {
+    pub device_key: str
+    pub layout_id: str
+    pub active_layer_idx: u64
+    pub layers: Vec<Layer>
+    pub via_macros: Vec<ViaMacroSlot>
+}
+
+/// Initial first-connect board keymap backup (`backups/<vid>_<pid>_initial.json`).
+@derive(Eq)
+pub struct BoardBackup {
+    pub vid: u16
+    pub pid: u16
+    pub product_name: str
+    pub layers: Vec<Vec<u16>>
+    pub encoders: Vec<(u16, u16)>
+}
+
 pub struct WorkspaceState {
     pub layout_id: str
     pub active_layer_idx: u64
@@ -488,6 +541,9 @@ pub struct WorkspaceState {
     pub pinned_target: Option<SelectedTarget>
     pub layers: Vec<Layer>
     pub via_macros: Vec<ViaMacroSlot>
+    pub app_layer_rules: Vec<AppLayerRule>
+    pub device_profiles: Map<str, DeviceProfile>
+    pub custom_layout_json: Option<str>
 }
 
 pub fn WorkspaceState.default() -> WorkspaceState {
@@ -501,7 +557,54 @@ pub fn WorkspaceState.default() -> WorkspaceState {
         pinned_target: .None
         layers: default_layers()
         via_macros: default_via_macros()
+        app_layer_rules: []
+        device_profiles: Map.new()
+        custom_layout_json: .None
     }
+}
+
+/// Save current workspace layers/macros into `device_profiles[device_key]`.
+pub fn WorkspaceState.save_device_profile(mut w: WorkspaceState, device_key: str) {
+    let prof = DeviceProfile {
+        device_key: device_key.clone()
+        layout_id: w.layout_id.clone()
+        active_layer_idx: w.active_layer_idx
+        layers: w.layers.clone()
+        via_macros: w.via_macros.clone()
+    }
+    w.device_profiles.insert(device_key.clone(), move prof)
+}
+
+/// Restore saved profile for `device_key` if present. Returns `true` if switched.
+pub fn WorkspaceState.load_device_profile(mut w: WorkspaceState, device_key: str) -> bool {
+    let prof_opt = match w.device_profiles.lookup(device_key) {
+        .Some(p) => Option<DeviceProfile>.Some(p.clone())
+        .None => Option<DeviceProfile>.None
+    }
+    let .Some(prof) = prof_opt else { return false }
+    if prof.layers.is_empty() {
+        return false
+    }
+    w.layout_id = prof.layout_id
+    w.active_layer_idx = if prof.active_layer_idx >= prof.layers.len() { prof.layers.len() - 1 } else { prof.active_layer_idx }
+    w.layers = prof.layers
+    w.via_macros = prof.via_macros
+    true
+}
+
+/// Return matching layer index for a foreground window app name using `app_layer_rules`.
+pub fn WorkspaceState.match_app_layer(w: WorkspaceState, app_name: str) -> Option<u64> {
+    let lower = std.text.lower(app_name.trim())
+    if lower.is_empty() {
+        return .None
+    }
+    for rule in w.app_layer_rules {
+        let pat = std.text.lower(rule.app_pattern.trim())
+        if !pat.is_empty() && lower.contains(pat) && rule.layer_idx < w.layers.len() {
+            return .Some(rule.layer_idx)
+        }
+    }
+    .None
 }
 
 pub fn WorkspaceState.layout(w: WorkspaceState) -> HardwareLayout {
@@ -938,6 +1041,67 @@ pub fn WorkspaceState.to_json_pretty(w: WorkspaceState) -> str {
         out.push_str(",\"pinnedTarget\":")
         push_target_json(mut out, pin)
     }
+    if !w.app_layer_rules.is_empty() {
+        out.push_str(",\"appLayerRules\":[")
+        let first_r = true
+        for rule in w.app_layer_rules {
+            if !first_r { out.push_byte(',') }
+            out.push_str("{\"app\":")
+            push_json_str(mut out, rule.app_pattern)
+            out.push_str(",\"layer\":")
+            out.push_u64(rule.layer_idx)
+            out.push_byte('}')
+            first_r = false
+        }
+        out.push_byte(']')
+    }
+    if !w.device_profiles.is_empty() {
+        out.push_str(",\"deviceProfiles\":[")
+        let first_p = true
+        w.device_profiles.for_each { dk, prof =>
+            if !first_p { out.push_byte(',') }
+            out.push_str("{\"key\":")
+            push_json_str(mut out, dk)
+            out.push_str(",\"layoutId\":")
+            push_json_str(mut out, prof.layout_id)
+            out.push_str(",\"activeLayerIdx\":")
+            out.push_u64(prof.active_layer_idx)
+            out.push_str(",\"layers\":[")
+            let first_pl = true
+            for pl in prof.layers {
+                if !first_pl { out.push_byte(',') }
+                push_layer_json(mut out, pl)
+                first_pl = false
+            }
+            out.push_str("],\"viaMacros\":[")
+            let first_pm = true
+            for pm in prof.via_macros {
+                if !first_pm { out.push_byte(',') }
+                out.push_str("{\"id\":")
+                out.push_u64(pm.id)
+                if !pm.name.is_empty() {
+                    out.push_str(",\"name\":")
+                    push_json_str(mut out, pm.name)
+                }
+                out.push_str(",\"steps\":[")
+                let first_ps = true
+                for ps in pm.steps {
+                    if !first_ps { out.push_byte(',') }
+                    push_macro_step_json(mut out, ps)
+                    first_ps = false
+                }
+                out.push_str("]}")
+                first_pm = false
+            }
+            out.push_str("]}")
+            first_p = false
+        }
+        out.push_byte(']')
+    }
+    if w.custom_layout_json is .Some(clj) {
+        out.push_str(",\"customLayoutJson\":")
+        push_json_str(mut out, clj)
+    }
     out.push_byte('}')
 
     let raw = try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
@@ -1249,6 +1413,88 @@ pub fn WorkspaceState.from_json_str(text: str) -> WorkspaceState fails { Workspa
         via_macros.push(ViaMacroSlot { id, steps: [] })
     }
 
+    let app_layer_rules: Vec<AppLayerRule> = []
+    let rules_opt = try { root.opt_field("appLayerRules")? } catch { std.json.Bad { .. } => .None }
+    if rules_opt is .Some(rarr) {
+        let rc = rarr
+        while true {
+            let next_opt = try { rc.next_elem()? } catch { std.json.Bad { .. } => .None }
+            match next_opt {
+                .Some(elem) => {
+                    let app_pat = try { elem.str_or("app", "")? } catch { std.json.Bad { .. } => "" }
+                    let lidx = try { elem.u64_or("layer", 0)? } catch { std.json.Bad { .. } => 0 }
+                    if !app_pat.trim().is_empty() {
+                        app_layer_rules.push(AppLayerRule { app_pattern: move app_pat, layer_idx: lidx })
+                    }
+                }
+                .None => break
+            }
+        }
+    }
+
+    let device_profiles: Map<str, DeviceProfile> = Map.new()
+    let profs_opt = try { root.opt_field("deviceProfiles")? } catch { std.json.Bad { .. } => .None }
+    if profs_opt is .Some(parr) {
+        let pc = parr
+        while true {
+            let next_opt = try { pc.next_elem()? } catch { std.json.Bad { .. } => .None }
+            match next_opt {
+                .Some(elem) => {
+                    let dk = try { elem.str_or("key", "")? } catch { std.json.Bad { .. } => "" }
+                    let lid = try { elem.str_or("layoutId", "adafruit-macropad-3x4")? } catch { std.json.Bad { .. } => "adafruit-macropad-3x4" }
+                    let al = try { elem.u64_or("activeLayerIdx", 0)? } catch { std.json.Bad { .. } => 0 }
+                    let players: Vec<Layer> = []
+                    let pl_opt = try { elem.opt_field("layers")? } catch { std.json.Bad { .. } => .None }
+                    if pl_opt is .Some(plarr) {
+                        let plc = plarr
+                        let pli: u64 = 0
+                        while true {
+                            let pn = try { plc.next_elem()? } catch { std.json.Bad { .. } => .None }
+                            match pn {
+                                .Some(pe) => {
+                                    players.push(parse_layer_cursor(pe, pli))
+                                    pli += 1
+                                }
+                                .None => break
+                            }
+                        }
+                    }
+                    let pmacros: Vec<ViaMacroSlot> = []
+                    let pm_opt = try { elem.opt_field("viaMacros")? } catch { std.json.Bad { .. } => .None }
+                    if pm_opt is .Some(pmarr) {
+                        let pmc = pmarr
+                        let pmi: u64 = 0
+                        while true {
+                            let mn = try { pmc.next_elem()? } catch { std.json.Bad { .. } => .None }
+                            match mn {
+                                .Some(me) => {
+                                    let id = try { me.u64_or("id", pmi)? } catch { std.json.Bad { .. } => pmi }
+                                    let name = try { me.str_or("name", "")? } catch { std.json.Bad { .. } => "" }
+                                    let steps = parse_steps_array(me, "steps")
+                                    pmacros.push(ViaMacroSlot { id, name: move name, steps: move steps })
+                                    pmi += 1
+                                }
+                                .None => break
+                            }
+                        }
+                    }
+                    if !dk.is_empty() && !players.is_empty() {
+                        device_profiles.insert(dk.clone(), DeviceProfile {
+                            device_key: move dk
+                            layout_id: move lid
+                            active_layer_idx: al
+                            layers: move players
+                            via_macros: move pmacros
+                        })
+                    }
+                }
+                .None => break
+            }
+        }
+    }
+
+    let custom_layout_json = try { root.opt_str("customLayoutJson")? } catch { std.json.Bad { .. } => .None }
+
     WorkspaceState {
         layout_id: move layout_id
         active_layer_idx
@@ -1259,6 +1505,9 @@ pub fn WorkspaceState.from_json_str(text: str) -> WorkspaceState fails { Workspa
         pinned_target
         layers: move layers
         via_macros: move via_macros
+        app_layer_rules: move app_layer_rules
+        device_profiles: move device_profiles
+        custom_layout_json: move custom_layout_json
     }
 }
 
@@ -1279,8 +1528,8 @@ pub fn WorkspaceState.load_from_path(path: str) -> WorkspaceState needs { std.sy
     WorkspaceState.from_json_str(text)?
 }
 
-/// Atomically persist workspace state via temp file + rename.
-pub fn WorkspaceState.save_to_path(w: WorkspaceState, path: str) needs { std.sys.Fs } fails { WorkspaceError } {
+/// Atomically persist workspace state with `.bak` backup and Windows AV rename retry backoff.
+pub fn WorkspaceState.save_to_path(w: WorkspaceState, path: str) needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
     if native_path_parent(path) is .Some(parent) {
         try {
             std.sys.Fs.make_dir_all(parent)?
@@ -1289,6 +1538,21 @@ pub fn WorkspaceState.save_to_path(w: WorkspaceState, path: str) needs { std.sys
                 operation: "Workspace.create_dir"
                 path: parent.clone()
                 message: kind.message()
+            }
+        }
+    }
+    // Keep a rolling backup of the previous valid file before overwriting.
+    let prev_ok = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if prev_ok {
+        let bak_path = "${path}.bak"
+        let prev_bytes = try {
+            Option<Vec<u8>>.Some(std.sys.Fs.read(path)?)
+        } catch {
+            std.sys.IoError { .. } => Option<Vec<u8>>.None
+        }
+        if prev_bytes is .Some(pb) {
+            if !pb.is_empty() {
+                let _ = try { std.sys.Fs.write(bak_path, pb)? } catch { std.sys.IoError { .. } => {} }
             }
         }
     }
@@ -1303,14 +1567,33 @@ pub fn WorkspaceState.save_to_path(w: WorkspaceState, path: str) needs { std.sys
             message: kind.message()
         }
     }
-    try {
-        std.sys.Fs.rename(tmp, path)?
-    } catch {
-        std.sys.IoError { kind, .. } => fail WorkspaceError.Io {
-            operation: "Workspace.rename"
-            path: path.clone()
-            message: kind.message()
+    // Retry rename up to 3 times with short backoff for transient Windows Defender / OneDrive locks.
+    let backoffs: [i64; 3] = [20, 50, 100]
+    let last_err: Option<str> = .None
+    let attempt: u64 = 0
+    while true {
+        let r = try {
+            std.sys.Fs.rename(tmp, path)?
+            Option<str>.None
+        } catch {
+            std.sys.IoError { kind, .. } => Option<str>.Some(kind.message())
         }
+        match move r {
+            .None => return
+            .Some(msg) => {
+                last_err = .Some(move msg)
+                if attempt >= 3 {
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(backoffs[attempt]))
+                attempt += 1
+            }
+        }
+    }
+    fail WorkspaceError.Io {
+        operation: "Workspace.rename"
+        path: path.clone()
+        message: last_err ?? "rename failed"
     }
 }
 
@@ -1331,7 +1614,59 @@ pub fn FileWorkspaceStore.load(s: FileWorkspaceStore) -> Option<WorkspaceState> 
     .Some(WorkspaceState.load_from_path(s.path)?)
 }
 
-pub fn FileWorkspaceStore.save(s: FileWorkspaceStore, state: WorkspaceState) needs { std.sys.Fs } fails { WorkspaceError } {
+/// Resilient load: archives corrupt `state.json`, attempts recovery from `state.json.bak`,
+/// and performs one-time migration from legacy `MacroForge/state.json` when present.
+pub fn FileWorkspaceStore.load_with_recovery(
+    s: FileWorkspaceStore,
+) -> (Option<WorkspaceState>, Option<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let exists = try { std.sys.Fs.exists(s.path)? } catch { std.sys.IoError { .. } => false }
+    if exists {
+        let res = try {
+            Result<WorkspaceState, WorkspaceError>.Ok(WorkspaceState.load_from_path(s.path)?)
+        } catch {
+            err => Result<WorkspaceState, WorkspaceError>.Err(move err)
+        }
+        match move res {
+            .Ok(ws) => return (.Some(move ws), .None)
+            .Err(err) => {
+                let ts = std.sys.Clock.wall().ns / 1_000_000_000
+                let corrupt_path = "${s.path}.corrupt.$ts"
+                let _ = try { std.sys.Fs.rename(s.path, corrupt_path)? } catch { std.sys.IoError { .. } => {} }
+                let bak = "${s.path}.bak"
+                let bak_exists = try { std.sys.Fs.exists(bak)? } catch { std.sys.IoError { .. } => false }
+                if bak_exists {
+                    let bak_res = try {
+                        Result<WorkspaceState, WorkspaceError>.Ok(WorkspaceState.load_from_path(bak)?)
+                    } catch {
+                        _ => Result<WorkspaceState, WorkspaceError>.Err(WorkspaceError.EmptyLayers { operation: "bak" })
+                    }
+                    if bak_res is .Ok(recovered) {
+                        return (.Some(move recovered), .Some("Recovered profile from state.json.bak (corrupt file saved to $corrupt_path)."))
+                    }
+                }
+                return (.None, .Some("Corrupt state.json archived to $corrupt_path (${err.describe()}) — using defaults."))
+            }
+        }
+    }
+    // Seamless one-time migration from legacy MacroForge/state.json
+    if legacy_state_path_for_os(std.os.windows()) is .Some(leg) {
+        let leg_ok = try { std.sys.Fs.exists(leg)? } catch { std.sys.IoError { .. } => false }
+        if leg_ok {
+            let leg_res = try {
+                Result<WorkspaceState, WorkspaceError>.Ok(WorkspaceState.load_from_path(leg)?)
+            } catch {
+                _ => Result<WorkspaceState, WorkspaceError>.Err(WorkspaceError.EmptyLayers { operation: "legacy" })
+            }
+            if leg_res is .Ok(migrated) {
+                let _ = try { migrated.save_to_path(s.path)? } catch { _ => {} }
+                return (.Some(move migrated), .Some("Migrated your existing profile from MacroForge/state.json."))
+            }
+        }
+    }
+    (.None, .None)
+}
+
+pub fn FileWorkspaceStore.save(s: FileWorkspaceStore, state: WorkspaceState) needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceError } {
     state.save_to_path(s.path)?
 }
 
@@ -1342,4 +1677,284 @@ pub fn FileWorkspaceStore.modified_ns(s: FileWorkspaceStore) -> Option<i64> need
     } catch {
         std.sys.IoError { .. } => .None
     }
+}
+
+// ── Initial Board Backup Persistence (`backups/<vid>_<pid>_initial.json`) ──
+
+pub fn board_backup_path(state_path: str, vid: u16, pid: u16) -> str {
+    let flavor = if std.os.windows() || state_path.contains("\\") {
+        std.path.PathFlavor.Windows
+    } else {
+        std.path.PathFlavor.Posix
+    }
+    let dir = match native_path_parent(state_path) {
+        .Some(p) => std.path.join_in(flavor, p, "backups")
+        .None => "backups"
+    }
+    std.path.join_in(flavor, dir, "${hex_u16(vid)}_${hex_u16(pid)}_initial.json")
+}
+
+pub fn BoardBackup.to_json(b: BoardBackup) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"vid\":")
+    out.push_u64(b.vid.to_u64())
+    out.push_str(",\"pid\":")
+    out.push_u64(b.pid.to_u64())
+    out.push_str(",\"productName\":")
+    push_json_str(mut out, b.product_name)
+    out.push_str(",\"layers\":[")
+    let fl = true
+    for layer in b.layers {
+        if !fl { out.push_byte(',') }
+        out.push_byte('[')
+        let fk = true
+        for kc in layer {
+            if !fk { out.push_byte(',') }
+            out.push_u64(kc.to_u64())
+            fk = false
+        }
+        out.push_byte(']')
+        fl = false
+    }
+    out.push_str("],\"encoders\":[")
+    let fe = true
+    for enc in b.encoders {
+        if !fe { out.push_byte(',') }
+        out.push_byte('[')
+        out.push_u64(enc.0.to_u64())
+        out.push_byte(',')
+        out.push_u64(enc.1.to_u64())
+        out.push_byte(']')
+        fe = false
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn BoardBackup.from_json(text: str) -> Option<BoardBackup> {
+    let root = std.json.Cursor.new(text)
+    let vid = (try { root.u64_or("vid", 0)? } catch { std.json.Bad { .. } => return .None }).to_u16()
+    let pid = (try { root.u64_or("pid", 0)? } catch { std.json.Bad { .. } => return .None }).to_u16()
+    let product_name = try { root.str_or("productName", "")? } catch { std.json.Bad { .. } => "" }
+    let layers: Vec<Vec<u16>> = []
+    if (try { root.opt_field("layers")? } catch { std.json.Bad { .. } => .None }) is .Some(larr) {
+        let lc = larr
+        while true {
+            match (try { lc.next_elem()? } catch { std.json.Bad { .. } => .None }) {
+                .Some(row_cur) => {
+                    let row: Vec<u16> = []
+                    let rc = row_cur
+                    while true {
+                        match (try { rc.next_elem()? } catch { std.json.Bad { .. } => .None }) {
+                            .Some(kc_cur) => {
+                                let v = try { kc_cur.as_u64()? } catch { std.json.Bad { .. } => 0 }
+                                row.push(v.to_u16())
+                            }
+                            .None => break
+                        }
+                    }
+                    layers.push(move row)
+                }
+                .None => break
+            }
+        }
+    }
+    let encoders: Vec<(u16, u16)> = []
+    if (try { root.opt_field("encoders")? } catch { std.json.Bad { .. } => .None }) is .Some(earr) {
+        let ec = earr
+        while true {
+            match (try { ec.next_elem()? } catch { std.json.Bad { .. } => .None }) {
+                .Some(pair_cur) => {
+                    let pc = pair_cur
+                    let cw: u16 = 0u16
+                    let ccw: u16 = 0u16
+                    if (try { pc.next_elem()? } catch { std.json.Bad { .. } => .None }) is .Some(a) {
+                        cw = (try { a.as_u64()? } catch { std.json.Bad { .. } => 0 }).to_u16()
+                    }
+                    if (try { pc.next_elem()? } catch { std.json.Bad { .. } => .None }) is .Some(b) {
+                        ccw = (try { b.as_u64()? } catch { std.json.Bad { .. } => 0 }).to_u16()
+                    }
+                    encoders.push((cw, ccw))
+                }
+                .None => break
+            }
+        }
+    }
+    if layers.is_empty() { return .None }
+    .Some(BoardBackup { vid, pid, product_name: move product_name, layers: move layers, encoders: move encoders })
+}
+
+pub fn save_initial_board_backup_if_missing(
+    state_path: str,
+    backup: BoardBackup,
+) -> bool needs { std.sys.Fs } {
+    let p = board_backup_path(state_path, backup.vid, backup.pid)
+    let exists = try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+    if exists {
+        return false
+    }
+    if native_path_parent(p) is .Some(dir) {
+        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => {} }
+    }
+    let write_res = try {
+        std.sys.Fs.write(p, std.bytes.of_str(backup.to_json()))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    write_res
+}
+
+pub fn load_initial_board_backup(state_path: str, vid: u16, pid: u16) -> Option<BoardBackup> needs { std.sys.Fs } {
+    let p = board_backup_path(state_path, vid, pid)
+    let text = try {
+        std.sys.Fs.read_text(p)?
+    } catch {
+        _ => return .None
+    }
+    BoardBackup.from_json(text)
+}
+
+// ── VIA / Vial KLE Physical Keyboard Layout JSON Parser ─────────────────
+
+/// Parse a VIA or Vial keyboard definition JSON (`matrix: {rows, cols}`, `layouts: {keymap: [...]}`).
+/// Supports KLE prop objects (`x`, `y`, `w`, `h`), matrix labels `"row,col"`,
+/// encoder annotations (`"0,0\n\n\n\n\n\n\n\n\ne"`), and layout option tags (`"row,col\n\n\nopt,val"`).
+pub fn parse_via_layout_json(json_text: str) -> Option<PhysicalLayout> {
+    let root = std.json.Cursor.new(json_text)
+    let name = try { root.str_or("name", "Custom Board")? } catch { std.json.Bad { .. } => "Custom Board" }
+    let mat_rows: u64 = 0
+    let mat_cols: u64 = 0
+    if (try { root.opt_field("matrix")? } catch { std.json.Bad { .. } => .None }) is .Some(m) {
+        mat_rows = try { m.u64_or("rows", 0)? } catch { std.json.Bad { .. } => 0 }
+        mat_cols = try { m.u64_or("cols", 0)? } catch { std.json.Bad { .. } => 0 }
+    }
+    let layout_options_count: u64 = 0
+    let layouts_cur = match (try { root.opt_field("layouts")? } catch { std.json.Bad { .. } => .None }) {
+        .Some(c) => c
+        .None => return .None
+    }
+    if (try { layouts_cur.opt_field("labels")? } catch { std.json.Bad { .. } => .None }) is .Some(lbls) {
+        let lc = lbls
+        while true {
+            match (try { lc.next_elem()? } catch { std.json.Bad { .. } => .None }) {
+                .Some(_) => { layout_options_count += 1 }
+                .None => break
+            }
+        }
+    }
+    let keymap_cur = match (try { layouts_cur.opt_field("keymap")? } catch { std.json.Bad { .. } => .None }) {
+        .Some(c) => c
+        .None => return .None
+    }
+
+    let keys: Vec<PhysicalKeyDef> = []
+    let cur_y: f32 = 0.0
+    let max_x: f32 = 0.0
+    let max_y: f32 = 0.0
+    let max_row: u64 = 0
+    let max_col: u64 = 0
+
+    let row_it = keymap_cur
+    while true {
+        let row_opt = try { row_it.next_elem()? } catch { std.json.Bad { .. } => .None }
+        let .Some(row_cur) = row_opt else { break }
+        if (try { row_cur.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }) != std.json.Kind.Array {
+            continue
+        }
+        let cur_x: f32 = 0.0
+        let next_w: f32 = 1.0
+        let next_h: f32 = 1.0
+        let elem_it = row_cur
+        while true {
+            let e_opt = try { elem_it.next_elem()? } catch { std.json.Bad { .. } => .None }
+            let .Some(elem) = e_opt else { break }
+            let ek = try { elem.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+            if ek == std.json.Kind.Object {
+                if (try { elem.opt_f64("x")? } catch { std.json.Bad { .. } => .None }) is .Some(dx) {
+                    cur_x += dx.to_f32()
+                }
+                if (try { elem.opt_f64("y")? } catch { std.json.Bad { .. } => .None }) is .Some(dy) {
+                    cur_y += dy.to_f32()
+                }
+                if (try { elem.opt_f64("w")? } catch { std.json.Bad { .. } => .None }) is .Some(dw) {
+                    next_w = if dw > 0.25 { dw.to_f32() } else { 1.0 }
+                }
+                if (try { elem.opt_f64("h")? } catch { std.json.Bad { .. } => .None }) is .Some(dh) {
+                    next_h = if dh > 0.25 { dh.to_f32() } else { 1.0 }
+                }
+            } else if ek == std.json.Kind.Str {
+                let lbl = try { elem.as_str()? } catch { std.json.Bad { .. } => "" }
+                // KLE label lines separated by '\n':
+                //   line 0 = "row,col" (matrix coord)
+                //   line 3 = "opt,val" (optional layout variant — only render default val == 0)
+                //   line 9 = "e" (rotary encoder marker)
+                let lines = std.text.split(lbl, "\n")
+                let is_default_opt = true
+                if lines.len() > 3 && !lines[3].trim().is_empty() {
+                    let op = std.text.split(lines[3].trim(), ",")
+                    if op.len() >= 2 && op[1].trim() != "0" {
+                        is_default_opt = false
+                    }
+                }
+                let is_encoder = lines.len() > 9 && std.text.lower(lines[9].trim()) == "e"
+                if !lines.is_empty() && is_default_opt {
+                    let coord_parts = std.text.split(lines[0].trim(), ",")
+                    if coord_parts.len() >= 2 {
+                        let r_ok = try {
+                            Option<u64>.Some(std.num.parse_u64(coord_parts[0].trim())?)
+                        } catch {
+                            _ => Option<u64>.None
+                        }
+                        let c_ok = try {
+                            Option<u64>.Some(std.num.parse_u64(coord_parts[1].trim())?)
+                        } catch {
+                            _ => Option<u64>.None
+                        }
+                        if r_ok is .Some(row_i) {
+                            if c_ok is .Some(col_i) {
+                                if row_i + 1 > max_row { max_row = row_i + 1 }
+                                if col_i + 1 > max_col { max_col = col_i + 1 }
+                                let kx = cur_x
+                                let ky = cur_y
+                                let kw = next_w
+                                let kh = next_h
+                                if kx + kw > max_x { max_x = kx + kw }
+                                if ky + kh > max_y { max_y = ky + kh }
+                                keys.push(PhysicalKeyDef {
+                                    row: row_i
+                                    col: col_i
+                                    x: kx
+                                    y: ky
+                                    w: kw
+                                    h: kh
+                                    is_encoder
+                                    encoder_id: if is_encoder { col_i.to_u8() } else { 0u8 }
+                                })
+                            }
+                        }
+                    }
+                }
+                cur_x += next_w
+                next_w = 1.0
+                next_h = 1.0
+            }
+        }
+        cur_y += 1.0
+    }
+
+    if keys.is_empty() {
+        return .None
+    }
+    let final_rows = if mat_rows > 0 { mat_rows } else { max_row }
+    let final_cols = if mat_cols > 0 { mat_cols } else { max_col }
+    .Some(PhysicalLayout {
+        name: move name
+        matrix_rows: final_rows
+        matrix_cols: final_cols
+        keys: move keys
+        total_w: if max_x > 1.0 { max_x } else { 1.0 }
+        total_h: if max_y > 1.0 { max_y } else { 1.0 }
+        layout_options_count
+    })
 }

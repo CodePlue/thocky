@@ -136,6 +136,14 @@ pub fn install_udev_rules_as_root() -> Result<str, str> needs { std.sys.Fs, std.
         let _ = try { std.sys.Fs.remove(legacy)? } catch { std.sys.IoError { .. } => {} }
     }
 
+    // Persist uinput kernel module loading across reboots.
+    let _ = try { std.sys.Fs.make_dir_all("/etc/modules-load.d")? } catch { std.sys.IoError { .. } => {} }
+    let _ = try {
+        std.sys.Fs.write("/etc/modules-load.d/thocky-uinput.conf", std.bytes.of_str("uinput\n"))?
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+
     let _ = run_best_effort("modprobe", ["uinput"], 3_000_000_000)
     let _ = run_best_effort("udevadm", ["control", "--reload-rules"], 5_000_000_000)
     let _ = run_best_effort("udevadm", ["trigger", "--subsystem-match=hidraw", "--action=add"], 5_000_000_000)
@@ -327,6 +335,10 @@ pub fn ensure_desktop_integration() needs { std.sys.Env, std.sys.Fs, std.sys.Pro
     let lower_exe = std.text.lower(exe)
     // Skip when running temporary blood test binaries under /tmp, Windows Temp, or blood_test
     if lower_exe.contains("/tmp/") || lower_exe.contains("\\temp\\") || lower_exe.contains("blood_test") {
+        return
+    }
+    // Skip writing user-local ~/.local/share/applications/ when installed system-wide (/usr/ or /opt/).
+    if std.os.linux() && (exe.starts_with("/usr/") || exe.starts_with("/opt/")) {
         return
     }
     let first_launch = true

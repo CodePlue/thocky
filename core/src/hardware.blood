@@ -268,19 +268,30 @@ pub enum HwCommand {
         pub summary: str
     }
     WriteViaMacros { pub bytes: Vec<u8> }
+    WriteCombo { pub slot: u8, pub entry: VialComboEntry }
+    SetRgbControl { pub channel: u8, pub value_id: u8, pub value: u8 }
+    StartVialUnlock
+    PollVialUnlock
+    RestoreBoardBackup { pub backup: BoardBackup, pub layout_id: str }
+    SetPhysicalLayout { pub layout: Option<PhysicalLayout> }
     SetMatrixPollLayout { pub layout_id: str }
     SyncHostGestures { pub bindings: Vec<HostGestureBinding>, pub macros: Vec<ViaMacroSlot> }
     TestAction { pub action: GestureAction, pub macros: Vec<ViaMacroSlot> }
     ProbeSystemHealth
 }
 
-/// Full VIA/Vial keymap, encoder, tap-dance, and macro dump.
+/// Full VIA/Vial keymap, encoder, tap-dance, combo, RGB, unlock, definition, and macro dump.
 pub struct ViaStateDump {
     pub layers: Vec<Vec<u16>>
     pub encoders: Vec<(u16, u16)>
     pub tap_dances: Vec<VialTapDanceEntry>
+    pub combos: Vec<VialComboEntry>
     pub macro_buf: Option<Vec<u8>>
     pub macro_count: u64
+    pub definition_json: Option<str>
+    pub unlock_status: VialUnlockStatus
+    pub rgb_brightness: Option<u8>
+    pub rgb_effect: Option<u8>
 }
 
 @derive(Copy, Eq)
@@ -303,6 +314,8 @@ pub enum HardwareEvent {
     RxFlash { pub label: str }
     WriteSucceeded { pub layer_idx: u64, pub target: SelectedTarget, pub summary: str }
     WriteFailed { pub layer_idx: u64, pub target: SelectedTarget, pub message: str }
+    VialUnlockUpdated { pub status: VialUnlockStatus }
+    RgbUpdated { pub brightness: Option<u8>, pub effect: Option<u8> }
     Notice { pub message: str, pub level: NoticeLevel, pub suppress_if_reconnecting: bool }
 }
 
@@ -412,13 +425,28 @@ pub fn build_host_bindings_from_workspace(ws: WorkspaceState) -> (str, Vec<HostG
     (ws.layout_id.clone(), move bindings, ws.via_macros.clone())
 }
 
-/// Read the complete VIA/Vial state (keymap, encoders, tap dances, macros) from a connected client.
+/// Read the complete VIA/Vial state (keymap, encoders, tap dances, combos, definition, unlock, RGB, macros).
 pub fn read_all_via(
     mut client: ViaClient,
     layout_id: str,
+    custom_layout: Option<PhysicalLayout>,
 ) -> ViaStateDump needs { PlatformNative, std.sys.Clock } fails { ViaError } {
-    let layout = layout_by_id(layout_id)
-    let layers = client.read_full_keymap(layout.matrix_rows, layout.matrix_cols)?
+    let def_json = client.get_vial_definition()
+    let parsed_def = match def_json {
+        .Some(ref_txt) => parse_via_layout_json(ref_txt)
+        .None => Option<PhysicalLayout>.None
+    }
+    let (mat_rows, mat_cols) = match parsed_def {
+        .Some(pl) => (pl.matrix_rows, pl.matrix_cols)
+        .None => match custom_layout {
+            .Some(cl) => (cl.matrix_rows, cl.matrix_cols)
+            .None => {
+                let layout = layout_by_id(layout_id)
+                (layout.matrix_rows, layout.matrix_cols)
+            }
+        }
+    }
+    let layers = client.read_full_keymap(mat_rows, mat_cols)?
     let encoders: Vec<(u16, u16)> = []
     let l: u64 = 0
     while l < layers.len() {
@@ -428,18 +456,51 @@ pub fn read_all_via(
         l += 1
     }
     let tap_dances = client.read_all_tap_dances()
+    let combos = client.read_all_combos()
     let macro_buf = try {
         Option<Vec<u8>>.Some(client.read_macros_buffer()?)
     } catch {
         _ => Option<Vec<u8>>.None
     }
+    let unlock_status = if client.vial_protocol.is_some() {
+        try { client.get_unlock_status()? } catch { _ => VialUnlockStatus.unlocked_default() }
+    } else {
+        VialUnlockStatus.unlocked_default()
+    }
+    let rgb_brightness: Option<u8> = if client.protocol_version >= 11u16 {
+        client.get_rgb_value(CHANNEL_RGB_MATRIX, RGB_VAL_BRIGHTNESS)
+    } else {
+        Option<u8>.None
+    }
+    let rgb_effect: Option<u8> = if client.protocol_version >= 11u16 {
+        client.get_rgb_value(CHANNEL_RGB_MATRIX, RGB_VAL_EFFECT)
+    } else {
+        Option<u8>.None
+    }
     ViaStateDump {
         layers: move layers
         encoders: move encoders
         tap_dances: move tap_dances
+        combos: move combos
         macro_buf: move macro_buf
         macro_count: client.macro_count
+        definition_json: move def_json
+        unlock_status: move unlock_status
+        rgb_brightness
+        rgb_effect
     }
+}
+
+/// Read the active foreground window application name (best-effort; empty string if unsupported).
+pub fn active_window_app_name() -> str needs { PlatformNative } {
+    let buf: [u8; 256] = [0u8; 256]
+    let n = PlatformNative.active_window_app(mut buf)
+    if n <= 0 {
+        return ""
+    }
+    let len = n.to_u64()
+    let clamped = if len > 256 { 256 } else { len }
+    std.text.from_utf8_lossy(buf[0..clamped])
 }
 
 /// Write a keycode to a `SelectedTarget` and verify by reading it back.
@@ -508,7 +569,9 @@ pub fn ViaTransportFactory.open(f: ViaTransportFactory, move path: HidrawPath) -
 pub struct HardwareController {
     pub active_via: Option<ViaClient>
     pub poll_layout_id: str
+    pub custom_layout: Option<PhysicalLayout>
     pub last_matrix_sig: str
+    pub last_tick_ms: u64
     pub manual_disconnect: bool
     pub health: ConnectionHealth
     pub hotplug_gate: PollGate
@@ -534,7 +597,9 @@ pub fn HardwareController.new(
     HardwareController {
         active_via: .None
         poll_layout_id: "adafruit-macropad-3x4"
+        custom_layout: .None
         last_matrix_sig: ""
+        last_tick_ms: 0
         manual_disconnect: false
         health: ConnectionHealth.new(threshold)
         hotplug_gate: PollGate.new(hotplug_sched)
@@ -565,7 +630,8 @@ pub fn HardwareController.live(move config: AppConfig, move logger: DiagnosticLo
     ctrl
 }
 
-pub fn HardwareController.shutdown(mut ctrl: HardwareController) needs { PlatformNative } {
+pub fn HardwareController.shutdown(mut ctrl: HardwareController) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, PlatformNative } {
+    ctrl.executor.release_all_held()
     if std.mem.take(mut ctrl.active_via) is .Some(client) {
         client.close()
     }
@@ -633,16 +699,44 @@ pub fn HardwareController.tick(
     now_ms_val: u64,
     mut events: Vec<HardwareEvent>,
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, PlatformNative } {
+    // Detect OS sleep/hibernate wake via monotonic clock jump > 5,000 ms and force a clean HID reconnect.
+    if ctrl.last_tick_ms > 0 && now_ms_val > ctrl.last_tick_ms && (now_ms_val - ctrl.last_tick_ms) > 5_000 {
+        ctrl.last_tick_ms = now_ms_val
+        if ctrl.active_via.is_some() {
+            ctrl.logger.log("sleep/wake detected (clock jump > 5s) — releasing keys and forcing clean HID reconnect")
+            ctrl.executor.release_all_held()
+            if std.mem.take(mut ctrl.active_via) is .Some(client) {
+                client.close()
+            }
+            ctrl.last_matrix_sig = ""
+            ctrl.health.reset()
+            let _ = ctrl.gestures.set_bindings([], [])
+            ctrl.hotplug_gate.reset_immediate()
+            events.push(HardwareEvent.Disconnected {
+                reconnecting: true
+                notice: .Some(("Resumed from sleep — reconnecting to board…", NoticeLevel.Info))
+            })
+            return
+        }
+    }
+    ctrl.last_tick_ms = now_ms_val
+
     if ctrl.active_via.is_some() {
         if ctrl.evdev.has_open_fds() {
             ctrl.evdev.close_all()
         }
         let client_opt = std.mem.take(mut ctrl.active_via)
         if client_opt is .Some(client) {
-            let layout = layout_by_id(ctrl.poll_layout_id)
+            let (mat_rows, mat_cols) = match ctrl.custom_layout {
+                .Some(pl) => (pl.matrix_rows, pl.matrix_cols)
+                .None => {
+                    let layout = layout_by_id(ctrl.poll_layout_id)
+                    (layout.matrix_rows, layout.matrix_cols)
+                }
+            }
             let res = try {
                 Result<Vec<(u64, u64)>, ViaError>.Ok(
-                    client.get_switch_matrix_state(layout.matrix_rows, layout.matrix_cols)?
+                    client.get_switch_matrix_state(mat_rows, mat_cols)?
                 )
             } catch {
                 err => Result<Vec<(u64, u64)>, ViaError>.Err(move err)
@@ -684,6 +778,7 @@ pub fn HardwareController.tick(
                         ctrl.health.reset()
                         let released = ctrl.gestures.set_bindings([], [])
                         ctrl.release_mods(released)
+                        ctrl.executor.release_all_held()
                         ctrl.hotplug_gate.reset_after(now_ms_val)
                         events.push(HardwareEvent.Disconnected {
                             reconnecting: true
@@ -825,7 +920,7 @@ pub fn HardwareController.handle_command(
                 let info = client.probe(path, name)?
                 info.vid = vid
                 info.pid = pid
-                let dump = read_all_via(mut client, layout_id)?
+                let dump = read_all_via(mut client, layout_id, ctrl.custom_layout.clone())?
                 Result<(ViaClient, ViaProbeInfo, ViaStateDump), ViaError>.Ok((move client, move info, move dump))
             } catch {
                 err => Result<(ViaClient, ViaProbeInfo, ViaStateDump), ViaError>.Err(move err)
@@ -835,8 +930,31 @@ pub fn HardwareController.handle_command(
                     ctrl.logger.log(
                         "connected ${info.product_name} on $path — VIA v${info.protocol_version}, layers=${info.layer_count}, macros=${info.macro_count}"
                     )
+                    // Auto-save initial first-connect board backup before any user edits.
+                    if ctrl.config.state_path is .Some(sp) {
+                        if info.vid != 0u16 || info.pid != 0u16 {
+                            let saved = save_initial_board_backup_if_missing(
+                                sp,
+                                BoardBackup {
+                                    vid: info.vid
+                                    pid: info.pid
+                                    product_name: info.product_name.clone()
+                                    layers: dump.layers.clone()
+                                    encoders: dump.encoders.clone()
+                                },
+                            )
+                            if saved {
+                                ctrl.logger.log("saved initial board backup for 0x${hex_u16(info.vid)}:0x${hex_u16(info.pid)}")
+                            }
+                        }
+                    }
+                    // If Vial provided a physical definition, cache it for matrix polling.
+                    if dump.definition_json is .Some(def_txt) {
+                        ctrl.custom_layout = parse_via_layout_json(def_txt)
+                    }
                     let released = ctrl.gestures.set_bindings([], [])
                     ctrl.release_mods(released)
+                    ctrl.executor.release_all_held()
                     ctrl.active_via = .Some(move client)
                     ctrl.poll_layout_id = move layout_id
                     ctrl.last_matrix_sig = ""
@@ -868,6 +986,7 @@ pub fn HardwareController.handle_command(
             ctrl.health.reset()
             let released = ctrl.gestures.set_bindings([], [])
             ctrl.release_mods(released)
+            ctrl.executor.release_all_held()
             ctrl.logger.log("user disconnected manually")
             events.push(HardwareEvent.Disconnected {
                 reconnecting: false
@@ -878,7 +997,7 @@ pub fn HardwareController.handle_command(
             let client_opt = std.mem.take(mut ctrl.active_via)
             if client_opt is .Some(client) {
                 let res = try {
-                    Result<ViaStateDump, ViaError>.Ok(read_all_via(mut client, layout_id)?)
+                    Result<ViaStateDump, ViaError>.Ok(read_all_via(mut client, layout_id, ctrl.custom_layout.clone())?)
                 } catch {
                     err => Result<ViaStateDump, ViaError>.Err(move err)
                 }
@@ -1011,6 +1130,135 @@ pub fn HardwareController.handle_command(
                 }
             }
         }
+        .WriteCombo { slot, entry } => {
+            let client_opt = std.mem.take(mut ctrl.active_via)
+            if client_opt is .Some(client) {
+                let res = try {
+                    client.write_combo(slot, entry)?
+                    Result<(), ViaError>.Ok(())
+                } catch {
+                    err => Result<(), ViaError>.Err(move err)
+                }
+                ctrl.active_via = .Some(move client)
+                match move res {
+                    .Ok(()) => events.push(HardwareEvent.Notice {
+                        message: "✓ Saved Vial combo #$slot"
+                        level: .Success
+                        suppress_if_reconnecting: false
+                    })
+                    .Err(err) => events.push(HardwareEvent.Notice {
+                        message: "Combo write failed: ${err.describe()}"
+                        level: .Error
+                        suppress_if_reconnecting: false
+                    })
+                }
+            }
+        }
+        .SetRgbControl { channel, value_id, value } => {
+            let client_opt = std.mem.take(mut ctrl.active_via)
+            if client_opt is .Some(client) {
+                let res = try {
+                    client.set_rgb_value(channel, value_id, value)?
+                    Result<(), ViaError>.Ok(())
+                } catch {
+                    err => Result<(), ViaError>.Err(move err)
+                }
+                ctrl.active_via = .Some(move client)
+                match move res {
+                    .Ok(()) => events.push(HardwareEvent.RgbUpdated {
+                        brightness: if value_id == RGB_VAL_BRIGHTNESS { .Some(value) } else { .None }
+                        effect: if value_id == RGB_VAL_EFFECT { .Some(value) } else { .None }
+                    })
+                    .Err(err) => events.push(HardwareEvent.Notice {
+                        message: "RGB control unsupported: ${err.describe()}"
+                        level: .Warning
+                        suppress_if_reconnecting: false
+                    })
+                }
+            }
+        }
+        .StartVialUnlock => {
+            let client_opt = std.mem.take(mut ctrl.active_via)
+            if client_opt is .Some(client) {
+                let res = try {
+                    client.unlock_start()?
+                    let st = client.get_unlock_status()?
+                    Result<VialUnlockStatus, ViaError>.Ok(move st)
+                } catch {
+                    err => Result<VialUnlockStatus, ViaError>.Err(move err)
+                }
+                ctrl.active_via = .Some(move client)
+                match move res {
+                    .Ok(st) => {
+                        st.in_progress = true
+                        events.push(HardwareEvent.VialUnlockUpdated { status: move st })
+                    }
+                    .Err(err) => events.push(HardwareEvent.Notice {
+                        message: "Vial unlock start failed: ${err.describe()}"
+                        level: .Error
+                        suppress_if_reconnecting: false
+                    })
+                }
+            }
+        }
+        .PollVialUnlock => {
+            let client_opt = std.mem.take(mut ctrl.active_via)
+            if client_opt is .Some(client) {
+                let res = try {
+                    let (unlocked, _rem) = client.unlock_poll()?
+                    Result<bool, ViaError>.Ok(unlocked)
+                } catch {
+                    err => Result<bool, ViaError>.Err(move err)
+                }
+                ctrl.active_via = .Some(move client)
+                if res is .Ok(true) {
+                    events.push(HardwareEvent.VialUnlockUpdated {
+                        status: VialUnlockStatus.unlocked_default()
+                    })
+                    events.push(HardwareEvent.Notice {
+                        message: "✓ Vial keyboard unlocked!"
+                        level: .Success
+                        suppress_if_reconnecting: false
+                    })
+                }
+            }
+        }
+        .RestoreBoardBackup { backup, layout_id } => {
+            let client_opt = std.mem.take(mut ctrl.active_via)
+            if client_opt is .Some(client) {
+                let layout = layout_by_id(layout_id)
+                let mat_cols = layout.matrix_cols
+                let written: u64 = 0
+                let skipped: u64 = 0
+                let l: u64 = 0
+                while l < backup.layers.len() {
+                    let layer_codes = backup.layers[l]
+                    let idx: u64 = 0
+                    while idx < layer_codes.len() {
+                        let r = (idx / mat_cols).to_u8()
+                        let col = (idx % mat_cols).to_u8()
+                        let did = try {
+                            client.set_keycode_if_changed(l.to_u8(), r, col, layer_codes[idx])?
+                        } catch {
+                            _ => false
+                        }
+                        if did { written += 1 } else { skipped += 1 }
+                        idx += 1
+                    }
+                    l += 1
+                }
+                ctrl.active_via = .Some(move client)
+                events.push(HardwareEvent.Notice {
+                    message: "✓ Restored original board backup ($written changed, $skipped skipped)"
+                    level: .Success
+                    suppress_if_reconnecting: false
+                })
+            }
+        }
+        .SetPhysicalLayout { layout } => {
+            ctrl.custom_layout = move layout
+            ctrl.last_matrix_sig = ""
+        }
         .SetMatrixPollLayout { layout_id } => {
             ctrl.poll_layout_id = move layout_id
             ctrl.last_matrix_sig = ""
@@ -1018,6 +1266,7 @@ pub fn HardwareController.handle_command(
         .SyncHostGestures { bindings, macros } => {
             let released = ctrl.gestures.set_bindings(move bindings, move macros)
             ctrl.release_mods(released)
+            ctrl.executor.release_all_held()
         }
     }
 }

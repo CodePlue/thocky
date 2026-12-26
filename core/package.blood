@@ -1,6 +1,6 @@
 Package {
     name: "thocky_core"
-    version: "0.3.0"
+    version: "0.4.0"
     entry: "thocky_core.main"
     ffi: .Some { value: Ffi {
         symbols: ["thocky_*"]
@@ -8,6 +8,7 @@ Package {
         linux: Link {
             c_sources: ["native/thocky_platform_linux.c"]
             c_flags: ["-std=c11"]
+            libs: ["pthread"]
         }
         windows: Link {
             c_sources: ["native/thocky_platform_win.c"]
@@ -15,8 +16,9 @@ Package {
             libs: ["hid", "setupapi", "user32", "advapi32", "ole32", "kernel32", "winhttp"]
         }
         macos: Link {
-            c_sources: ["native/thocky_platform_stub.c"]
+            c_sources: ["native/thocky_platform_macos.c"]
             c_flags: ["-std=c11"]
+            frameworks: ["IOKit", "CoreFoundation", "CoreGraphics"]
         }
     } }
 }

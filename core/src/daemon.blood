@@ -62,13 +62,20 @@ pub fn run_daemon(
         .Some(s) => .Some(s.clone())
         .None => .None
     })
-    defer executor.close()
+    defer {
+        executor.release_all_held()
+        executor.close()
+    }
 
     let active_via: Option<ViaClient> = .None
     let engine = HostGestureEngine.new()
     let layout_id = "adafruit-macropad-3x4"
+    let app_rules: Vec<AppLayerRule> = []
+    let last_app_name = ""
     let last_state_mtime: Option<i64> = .None
+    let last_tick_ms: u64 = 0
     let state_gate = PollGate.new(BackoffSchedule.spaced(config.state_reload_interval_ms))
+    let app_gate = PollGate.new(BackoffSchedule.spaced(1000))
     let hotplug_gate = PollGate.new(
         BackoffSchedule.exponential(config.hotplug_base_interval_ms)
             .max_delay(config.hotplug_max_interval_ms)
@@ -76,10 +83,22 @@ pub fn run_daemon(
     let health = ConnectionHealth.new(config.disconnect_error_threshold)
     let paused_for_gui = false
 
-    reload_daemon_state(store, mut engine, mut layout_id, mut last_state_mtime, true, logger)
+    reload_daemon_state(store, mut engine, mut layout_id, mut app_rules, mut last_state_mtime, true, logger)
 
     while PlatformNative.daemon_should_stop() == 0 {
         let now = now_ms()
+        // Detect OS sleep/hibernate wake (> 5s monotonic jump) and force clean HID reconnect.
+        if last_tick_ms > 0 && now > last_tick_ms && (now - last_tick_ms) > 5_000 {
+            logger.log("[daemon] sleep/wake detected — releasing held keys & forcing clean HID reconnect")
+            executor.release_all_held()
+            if std.mem.take(mut active_via) is .Some(c) {
+                c.close()
+            }
+            health.reset()
+            hotplug_gate.reset_immediate()
+        }
+        last_tick_ms = now
+
         if is_gui_running(config.gui_pid_path) {
             if !paused_for_gui {
                 logger.log("[daemon] GUI opened — pausing background polling")
@@ -94,19 +113,59 @@ pub fn run_daemon(
                         err => logger.log("[daemon] mod release err: ${err.describe()}")
                     }
                 }
+                executor.release_all_held()
             }
             std.sys.Clock.sleep(std.time.millis(250))
             continue
         } else if paused_for_gui {
             logger.log("[daemon] GUI closed — resuming background gesture runner")
             paused_for_gui = false
-            reload_daemon_state(store, mut engine, mut layout_id, mut last_state_mtime, true, logger)
+            reload_daemon_state(store, mut engine, mut layout_id, mut app_rules, mut last_state_mtime, true, logger)
             hotplug_gate.reset_immediate()
         }
 
         if state_gate.is_due(now) {
             state_gate.mark_attempt(now)
-            reload_daemon_state(store, mut engine, mut layout_id, mut last_state_mtime, false, logger)
+            reload_daemon_state(store, mut engine, mut layout_id, mut app_rules, mut last_state_mtime, false, logger)
+        }
+
+        // Wireless battery protection: when 0 host-gesture bindings and 0 app-layer rules exist,
+        // do NOT keep a VIA HID handle open or poll SWITCH_MATRIX_STATE!
+        let daemon_needed = engine.is_active() || !app_rules.is_empty()
+        if !daemon_needed {
+            if std.mem.take(mut active_via) is .Some(c) {
+                logger.log("[daemon] 0 active host gestures — closing HID handle to save wireless battery")
+                executor.release_all_held()
+                c.close()
+                health.reset()
+            }
+            std.sys.Clock.sleep(std.time.millis(500))
+            continue
+        }
+
+        // Optional per-app active-window layer auto-switching.
+        if !app_rules.is_empty() && app_gate.is_due(now) {
+            app_gate.mark_attempt(now)
+            let app_now = active_window_app_name()
+            if !app_now.is_empty() && app_now != last_app_name {
+                last_app_name = app_now.clone()
+                if store is .Some(s) {
+                    let (ws_opt, _) = s.load_with_recovery()
+                    if ws_opt is .Some(ws) {
+                        if ws.match_app_layer(app_now) is .Some(target_layer) {
+                            if target_layer != ws.active_layer_idx {
+                                logger.log("[daemon] active app '$app_now' -> switching host gestures to layer $target_layer")
+                                executor.release_all_held()
+                                let switched = ws
+                                switched.active_layer_idx = target_layer
+                                let (lid, bindings, macros) = build_host_bindings_from_workspace(switched)
+                                layout_id = move lid
+                                let _ = engine.set_bindings(move bindings, move macros)
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if active_via.is_none() {
@@ -193,7 +252,8 @@ pub fn run_daemon(
                                 err => logger.log("[daemon] mod release err: ${err.describe()}")
                             }
                         }
-                        reload_daemon_state(store, mut engine, mut layout_id, mut last_state_mtime, true, logger)
+                        executor.release_all_held()
+                        reload_daemon_state(store, mut engine, mut layout_id, mut app_rules, mut last_state_mtime, true, logger)
                         hotplug_gate.reset_after(now_ms())
                     } else {
                         active_via = .Some(move client)
@@ -215,10 +275,11 @@ priv fn reload_daemon_state(
     store: Option<FileWorkspaceStore>,
     mut engine: HostGestureEngine,
     mut layout_id: str,
+    mut app_rules: Vec<AppLayerRule>,
     mut last_mtime: Option<i64>,
     force: bool,
     logger: DiagnosticLogger,
-) needs { std.sys.Fs, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let mtime = match store {
         .Some(s) => s.modified_ns()
         .None => Option<i64>.None
@@ -229,27 +290,24 @@ priv fn reload_daemon_state(
     last_mtime = mtime
     let ws = match store {
         .Some(s) => {
-            let loaded = try {
-                Result<Option<WorkspaceState>, WorkspaceError>.Ok(s.load()?)
-            } catch {
-                err => Result<Option<WorkspaceState>, WorkspaceError>.Err(move err)
+            let (ws_opt, rec_msg) = s.load_with_recovery()
+            if rec_msg is .Some(rm) {
+                logger.log("[daemon] $rm")
             }
-            match move loaded {
-                .Ok(.Some(w)) => w
-                .Ok(.None) => WorkspaceState.default()
-                .Err(err) => {
-                    logger.log("[daemon] failed loading state.json (${err.describe()})")
-                    return
-                }
+            match move ws_opt {
+                .Some(w) => w
+                .None => WorkspaceState.default()
             }
         }
         .None => WorkspaceState.default()
     }
+    let rules_copy = ws.app_layer_rules.clone()
     let (lid, bindings, macros) = build_host_bindings_from_workspace(ws)
     let count = bindings.len()
     layout_id = move lid
+    app_rules = move rules_copy
     let _ = engine.set_bindings(move bindings, move macros)
-    logger.log("[daemon] loaded state.json ($count host-gesture switch(es), layout=$layout_id)")
+    logger.log("[daemon] loaded state.json ($count host-gesture switch(es), ${app_rules.len()} app rule(s), layout=$layout_id)")
 }
 
 /// Standalone headless entry point (`thocky-daemon`) supporting `--install-udev` (Linux)

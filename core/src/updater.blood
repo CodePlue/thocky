@@ -8,7 +8,7 @@ pub struct SemVer {
     pub patch: u64
 }
 
-/// Information about a GitHub Release returned by `/repos/<owner>/<repo>/releases/latest`.
+/// Information about a release returned by `latest.json` or GitHub Releases API.
 @derive(Eq)
 pub struct ReleaseInfo {
     pub tag_name: str
@@ -16,15 +16,51 @@ pub struct ReleaseInfo {
     pub html_url: str
     pub asset_name: str
     pub asset_url: str
+    pub asset_sha256: Option<str> = .None
     pub checksums_url: Option<str>
 }
 
-/// Result of checking GitHub Releases for a newer version of Thocky.
+/// Result of checking for a newer version of Thocky.
 @derive(Eq)
 pub enum UpdateCheckResult {
     UpToDate { pub current: str }
     Available { pub release: ReleaseInfo }
     Failed { pub reason: str }
+}
+
+/// How the running executable was installed (determines whether self-update should write in-place).
+@derive(Copy, Eq)
+pub enum InstallChannel {
+    UserManaged
+    PackageManaged
+}
+
+pub fn detect_install_channel(exe_path: str) -> InstallChannel {
+    let lower = std.text.lower(exe_path)
+    if exe_path.starts_with("/usr/")
+        || exe_path.starts_with("/opt/")
+        || exe_path.starts_with("/nix/store/")
+        || lower.contains("\\program files\\")
+        || lower.contains("\\program files (x86)\\")
+    {
+        .PackageManaged
+    } else {
+        .UserManaged
+    }
+}
+
+pub fn install_channel_update_hint(exe_path: str) -> Option<str> {
+    if detect_install_channel(exe_path) == .PackageManaged {
+        if exe_path.starts_with("/nix/store/") {
+            .Some("Managed by Nix — update via your flake or nix profile.")
+        } else if std.os.windows() {
+            .Some("Installed in Program Files — run the latest Thocky-Setup-x64.exe installer to update.")
+        } else {
+            .Some("System-managed install — update via apt/dpkg (.deb) or your package manager.")
+        }
+    } else {
+        .None
+    }
 }
 
 /// Parse `"v0.4.2"` or `"0.4.2-beta.1"` into `SemVer`.
@@ -33,7 +69,6 @@ pub fn parse_semver(raw: str) -> Option<SemVer> {
     if s.starts_with("v") || s.starts_with("V") {
         s = s[1..s.len()].clone()
     }
-    // Strip pre-release (`-...`) or build metadata (`+...`)
     let clean = s.clone()
     let i: u64 = 0
     let bs = std.bytes.of_str(s)
@@ -72,6 +107,61 @@ pub fn expected_release_asset_name(is_windows: bool) -> str {
     if is_windows { "thocky-windows-x64.exe" } else { "thocky-linux-x64" }
 }
 
+/// Parse static `latest.json` manifest (tiny <2 KB, zero GitHub API rate limit!).
+/// Format:
+/// `{ "version": "0.4.0", "tag_name": "v0.4.0", "html_url": "...",
+///    "assets": { "thocky-windows-x64.exe": { "url": "...", "sha256": "..." }, ... } }`
+pub fn parse_latest_manifest_json(json_str: str, is_windows: bool) -> Option<ReleaseInfo> {
+    let tag_name = extract_json_string_field(json_str, "tag_name")?
+    if tag_name.is_empty() {
+        return .None
+    }
+    let version = match extract_json_string_field(json_str, "version") {
+        .Some(v) if !v.is_empty() => v
+        _ => if tag_name.starts_with("v") || tag_name.starts_with("V") {
+            tag_name[1..tag_name.len()].clone()
+        } else {
+            tag_name.clone()
+        }
+    }
+    let html_url = extract_json_string_field(json_str, "html_url") ?? "$GITHUB_URL/releases/latest"
+    let want_asset = expected_release_asset_name(is_windows)
+
+    let asset_url = ""
+    let asset_sha: Option<str> = .None
+    let key = "\"$want_asset\""
+    if find_substr_from(json_str, key, 0) is .Some(pos) {
+        let block_start = pos + key.len()
+        if extract_json_string_field_from(json_str, "url", block_start) is .Some((u, next_p)) {
+            asset_url = move u
+            if extract_json_string_field_from(json_str, "sha256", block_start) is .Some((h, _)) {
+                let lh = std.text.lower(h.trim())
+                if lh.len() == 64 {
+                    asset_sha = .Some(move lh)
+                }
+            }
+            let _ = next_p
+        }
+    }
+    let checksums_url = match find_substr_from(json_str, "\"SHA256SUMS.txt\"", 0) {
+        .Some(cp) => match extract_json_string_field_from(json_str, "url", cp) {
+            .Some((u, _)) => Option<str>.Some(move u)
+            .None => Option<str>.None
+        }
+        .None => Option<str>.None
+    }
+
+    .Some(ReleaseInfo {
+        tag_name: move tag_name
+        version: move version
+        html_url: move html_url
+        asset_name: move want_asset
+        asset_url: move asset_url
+        asset_sha256: move asset_sha
+        checksums_url: move checksums_url
+    })
+}
+
 /// Parse GitHub Releases API JSON (`/releases/latest`) for a target OS.
 pub fn parse_github_release_json(json_str: str, is_windows: bool) -> Option<ReleaseInfo> {
     let tag_name = extract_json_string_field(json_str, "tag_name")?
@@ -95,6 +185,7 @@ pub fn parse_github_release_json(json_str: str, is_windows: bool) -> Option<Rele
         html_url: move html_url
         asset_name: move want_asset
         asset_url: move asset_url
+        asset_sha256: .None
         checksums_url: move checksums_url
     })
 }
@@ -105,7 +196,6 @@ pub fn parse_sha256sums(sums_text: str, asset_name: str) -> Option<str> {
     for line in lines {
         let t = line.trim()
         if t.is_empty() || t.starts_with("#") { continue }
-        // Format: `<64 hex chars>  <filename>` or `<64 hex chars> *<filename>`
         if t.len() < 66 { continue }
         let hash = std.text.lower(t[0..64])
         let rest = t[64..t.len()].trim()
@@ -119,16 +209,13 @@ pub fn parse_sha256sums(sums_text: str, asset_name: str) -> Option<str> {
     .None
 }
 
-/// Query GitHub Releases for the latest Thocky release.
-pub fn check_for_update(current_version: str) -> UpdateCheckResult needs { PlatformNative } {
-    let url = "https://api.github.com/repos/$GITHUB_REPO/releases/latest"
-    let buf = zero_vec_u8(65_536)
-    let n = PlatformNative.http_get(std.bytes.of_str(url), mut buf)
-    if n <= 0 {
-        return .Failed { reason: "Could not reach GitHub Releases." }
+/// Parse either `latest.json` manifest or GitHub Releases API JSON into `UpdateCheckResult`.
+pub fn evaluate_release_payload(body: str, current_version: str, is_windows: bool) -> UpdateCheckResult {
+    let parsed = match parse_latest_manifest_json(body, is_windows) {
+        .Some(r) => Option<ReleaseInfo>.Some(move r)
+        .None => parse_github_release_json(body, is_windows)
     }
-    let body = std.text.from_utf8_lossy(buf[0..n.to_u64()])
-    let .Some(rel) = parse_github_release_json(body, std.os.windows()) else {
+    let .Some(rel) = parsed else {
         return .Failed { reason: "No published release found yet." }
     }
     if is_newer_version(current_version, rel.version) {
@@ -136,6 +223,31 @@ pub fn check_for_update(current_version: str) -> UpdateCheckResult needs { Platf
     } else {
         .UpToDate { current: current_version.clone() }
     }
+}
+
+/// Query static `latest.json` first (zero rate limit), falling back to GitHub Releases API (256 KB buffer).
+pub fn check_for_update(current_version: str) -> UpdateCheckResult needs { PlatformNative } {
+    let m_buf = zero_vec_u8(32_768)
+    let mn = PlatformNative.http_get(std.bytes.of_str(LATEST_MANIFEST_URL), mut m_buf)
+    if mn > 0 {
+        let body = std.text.from_utf8_lossy(m_buf[0..mn.to_u64()])
+        if parse_latest_manifest_json(body, std.os.windows()) is .Some(rel) {
+            return if is_newer_version(current_version, rel.version) {
+                .Available { release: move rel }
+            } else {
+                .UpToDate { current: current_version.clone() }
+            }
+        }
+    }
+
+    let api_url = "https://api.github.com/repos/$GITHUB_REPO/releases/latest"
+    let buf = zero_vec_u8(262_144)
+    let n = PlatformNative.http_get(std.bytes.of_str(api_url), mut buf)
+    if n <= 0 {
+        return .Failed { reason: "Could not reach release server." }
+    }
+    let body = std.text.from_utf8_lossy(buf[0..n.to_u64()])
+    evaluate_release_payload(body, current_version, std.os.windows())
 }
 
 /// Compute lowercase 64-char SHA-256 hex digest of a local file via native C RFC 6234 hasher.
@@ -158,15 +270,83 @@ priv fn zero_vec_u8(len: u64) -> Vec<u8> {
     v
 }
 
-/// Download the release asset, verify SHA-256 when `SHA256SUMS.txt` is published,
-/// atomically swap the running executable, and optionally relaunch the GUI.
+/// Verify SHA-256 integrity FAIL-CLOSED against an expected hex digest.
+/// Returns `Ok(())` strictly when `actual == expected` (both 64 lowercase hex chars).
+pub fn verify_sha256_fail_closed(expected_opt: Option<str>, actual_opt: Option<str>, asset_name: str) -> Result<(), str> {
+    let .Some(expected_raw) = expected_opt else {
+        return Result<(), str>.Err("Missing SHA-256 checksum for $asset_name — aborted update (fail-closed).")
+    }
+    let expected = std.text.lower(expected_raw.trim())
+    if expected.len() != 64 {
+        return Result<(), str>.Err("Invalid SHA-256 checksum format for $asset_name — aborted update.")
+    }
+    let .Some(actual_raw) = actual_opt else {
+        return Result<(), str>.Err("Could not hash downloaded $asset_name — aborted update.")
+    }
+    let actual = std.text.lower(actual_raw.trim())
+    if actual != expected {
+        return Result<(), str>.Err("Checksum mismatch for $asset_name — aborted update.")
+    }
+    Result<(), str>.Ok(())
+}
+
+/// Resolve the expected SHA-256 hex digest for `release` (prefers manifest digest, else fetches `SHA256SUMS.txt`).
+pub fn resolve_expected_sha256(release: ReleaseInfo) -> Option<str> needs { PlatformNative } {
+    if release.asset_sha256 is .Some(h) {
+        if h.trim().len() == 64 {
+            return .Some(std.text.lower(h.trim()))
+        }
+    }
+    if release.checksums_url is .Some(sums_url) {
+        let sbuf = zero_vec_u8(32_768)
+        let sn = PlatformNative.http_get(std.bytes.of_str(sums_url), mut sbuf)
+        if sn > 0 {
+            let sums_txt = std.text.from_utf8_lossy(sbuf[0..sn.to_u64()])
+            return parse_sha256sums(sums_txt, release.asset_name)
+        }
+    }
+    .None
+}
+
+/// Verify and apply a previously downloaded staged binary (fail-closed on missing/mismatched SHA-256).
+pub fn verify_and_apply_staged_update(
+    release: ReleaseInfo,
+    staged: str,
+    expected_sha: Option<str>,
+    relaunch_gui: bool,
+) -> Result<str, str> needs { std.sys.Fs, PlatformNative } {
+    let actual = compute_file_sha256(staged)
+    if verify_sha256_fail_closed(expected_sha, actual, release.asset_name) is .Err(msg) {
+        let _ = try { std.sys.Fs.remove(staged)? } catch { std.sys.IoError { .. } => {} }
+        return Result<str, str>.Err(move msg)
+    }
+    let apply_rc = PlatformNative.apply_self_update(
+        std.bytes.of_str(staged),
+        if relaunch_gui { 1 } else { 0 },
+    )
+    if apply_rc != 0 {
+        return Result<str, str>.Err("Could not replace binary (check folder write permissions). Staged file: $staged")
+    }
+    Result<str, str>.Ok("Updated to ${release.tag_name}!")
+}
+
+/// Download the release asset, verify SHA-256 FAIL-CLOSED, atomically swap the running executable,
+/// and optionally relaunch the GUI.
 pub fn download_and_apply_update(
     release: ReleaseInfo,
     cache_dir: Option<str>,
     relaunch_gui: bool,
-) -> Result<str, str> needs { std.sys.Fs, PlatformNative } {
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, PlatformNative } {
+    let exe_path = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "" }
+    if install_channel_update_hint(exe_path) is .Some(hint) {
+        return Result<str, str>.Err(move hint)
+    }
     if release.asset_url.is_empty() {
         return Result<str, str>.Err("Release ${release.tag_name} does not contain ${release.asset_name}. Download manually from ${release.html_url}")
+    }
+    let expected = resolve_expected_sha256(release)
+    if expected.is_none() {
+        return Result<str, str>.Err("Missing SHA-256 checksum for ${release.asset_name} — aborted update (fail-closed).")
     }
     let flavor = if std.os.windows() { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
     let base_dir = match cache_dir {
@@ -181,35 +361,21 @@ pub fn download_and_apply_update(
         std.bytes.of_str(staged),
     )
     if dl_rc != 0 {
+        let _ = try { std.sys.Fs.remove(staged)? } catch { std.sys.IoError { .. } => {} }
         return Result<str, str>.Err("Failed downloading ${release.asset_name} from GitHub Releases.")
     }
 
-    // Verify SHA-256 integrity whenever SHA256SUMS.txt is attached to the release
-    if release.checksums_url is .Some(sums_url) {
-        let sbuf = zero_vec_u8(16_384)
-        let sn = PlatformNative.http_get(std.bytes.of_str(sums_url), mut sbuf)
-        if sn > 0 {
-            let sums_txt = std.text.from_utf8_lossy(sbuf[0..sn.to_u64()])
-            if parse_sha256sums(sums_txt, release.asset_name) is .Some(expected) {
-                let actual_opt = compute_file_sha256(staged)
-                if actual_opt is .Some(actual) {
-                    if actual != expected {
-                        let _ = try { std.sys.Fs.remove(staged)? } catch { std.sys.IoError { .. } => {} }
-                        return Result<str, str>.Err("Checksum mismatch for ${release.asset_name} — aborted update.")
-                    }
-                }
-            }
-        }
-    }
+    verify_and_apply_staged_update(release, staged, expected, relaunch_gui)
+}
 
-    let apply_rc = PlatformNative.apply_self_update(
-        std.bytes.of_str(staged),
-        if relaunch_gui { 1 } else { 0 },
-    )
-    if apply_rc != 0 {
-        return Result<str, str>.Err("Could not replace binary (check folder write permissions). Staged file: $staged")
+/// Non-blocking staged download path helper.
+pub fn staged_update_path(asset_name: str, cache_dir: Option<str>) -> str {
+    let flavor = if std.os.windows() { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
+    let base_dir = match cache_dir {
+        .Some(d) => std.path.join_in(flavor, d, "updates")
+        .None => if std.os.windows() { "thocky-updates" } else { "/tmp/thocky-updates" }
     }
-    Result<str, str>.Ok("Updated to ${release.tag_name}!")
+    std.path.join_in(flavor, base_dir, "$asset_name.download")
 }
 
 // ── Lightweight JSON & String Helpers (Zero External Dependencies) ──────
