@@ -41,6 +41,9 @@ jobs:
           $exe = Get-ChildItem -Path $dst -Recurse -Filter "blood.exe" | Select-Object -First 1
           $exe.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Append
 
+      - name: Fetch Blood packages
+        run: blood pkg fetch
+
       - name: Typecheck & ownership check
         run: blood check
 
