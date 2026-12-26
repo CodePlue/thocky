@@ -1,27 +1,35 @@
 {
-  "version": "0.4.0",
-  "tag_name": "v0.4.0",
-  "html_url": "https://github.com/CodePlue/thocky/releases/tag/v0.4.0",
+  "version": "0.4.1",
+  "tag_name": "v0.4.1",
+  "html_url": "https://github.com/CodePlue/thocky/releases/tag/v0.4.1",
   "assets": {
     "SHA256SUMS.txt": {
-      "url": "https://github.com/CodePlue/thocky/releases/download/v0.4.0/SHA256SUMS.txt",
-      "sha256": "2cce0cf26f2d01474ca17988cc7d6708be5a1f0feb0be5c237bb7f70880c4ee1"
+      "url": "https://github.com/CodePlue/thocky/releases/download/v0.4.1/SHA256SUMS.txt",
+      "sha256": "98940dcc0262ef4c658a11b3c1a6638ec33474d2fe97cb0ec1f869f2d087c54b"
     },
     "Thocky-Setup-x64.exe": {
-      "url": "https://github.com/CodePlue/thocky/releases/download/v0.4.0/Thocky-Setup-x64.exe",
-      "sha256": "058daf1f0168531b5869c6667bf333ad4fed88f55b127b8faa212165075dfb2e"
+      "url": "https://github.com/CodePlue/thocky/releases/download/v0.4.1/Thocky-Setup-x64.exe",
+      "sha256": "f143d91c27d2478c565ebb91121dcf72376ec8e775c53c03c493d94c3693023b"
     },
     "thocky-daemon-linux-x64": {
-      "url": "https://github.com/CodePlue/thocky/releases/download/v0.4.0/thocky-daemon-linux-x64",
-      "sha256": "c0f5e41fed2400593653c85cc611afc3ffac945a99b43da4a66d825b917e0204"
+      "url": "https://github.com/CodePlue/thocky/releases/download/v0.4.1/thocky-daemon-linux-x64",
+      "sha256": "128348c420aa938f5d8ac6811c568720b5b583cff19493c55644a4c0e46fb8d5"
     },
     "thocky-daemon-windows-x64.exe": {
-      "url": "https://github.com/CodePlue/thocky/releases/download/v0.4.0/thocky-daemon-windows-x64.exe",
-      "sha256": "512512d53a6d594e2e245532b30bf4db47f9dd0edc555d64677be64dad4e1187"
+      "url": "https://github.com/CodePlue/thocky/releases/download/v0.4.1/thocky-daemon-windows-x64.exe",
+      "sha256": "1c3b78d5183a46e7ca834f33dd127c97a72ca5443c0e1dd32bd9a7fb3cae1031"
+    },
+    "thocky-linux-x64": {
+      "url": "https://github.com/CodePlue/thocky/releases/download/v0.4.1/thocky-linux-x64",
+      "sha256": "5199000b03b2362304ca245ac9f9fed93a5dbe73fc67462320d1b32af78415d6"
     },
     "thocky-windows-x64.exe": {
-      "url": "https://github.com/CodePlue/thocky/releases/download/v0.4.0/thocky-windows-x64.exe",
-      "sha256": "9c9d7704b7b9f406ff4093dcc5cce61efdb8f3110ca5f06dcb0ad0fafe5222ed"
+      "url": "https://github.com/CodePlue/thocky/releases/download/v0.4.1/thocky-windows-x64.exe",
+      "sha256": "d94e179d82547a7cb14c8a7c54108a732a679ecfce178ad2b83d33fbee1dfa5b"
+    },
+    "thocky_0.4.1_amd64.deb": {
+      "url": "https://github.com/CodePlue/thocky/releases/download/v0.4.1/thocky_0.4.1_amd64.deb",
+      "sha256": "94634c40048608a184bf15f02f37c92f2a63291523b73a40c1e2545734c5aff9"
     }
   }
 }
