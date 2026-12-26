@@ -541,10 +541,10 @@ test "native app delight features starter packs match press layer trap and toast
     assert s.workspace.single_button_mode
     assert s.workspace.layers[0].keys[0].tap.qmk_code == 0x0106u16
 
-    // Match last press auto-calibrates tapping term
+    // Match last press auto-calibrates tapping term (180 + 30ms margin, snapped to 5ms -> 210ms)
     s.last_hold_ms = .Some(180)
     let _ = update_ui(mut s, Msg.MatchLastPress, mut cmds)
-    assert s.workspace.layers[0].keys[0].term_ms.as_u16() == 225u16
+    assert s.workspace.layers[0].keys[0].term_ms.as_u16() == 210u16
 
     // Clearing key produces an inline-Undo toast
     let _ = update_ui(mut s, Msg.ClearEntireKey, mut cmds)
@@ -629,4 +629,48 @@ test "v0.4 layout mismatch guard rgb controls and per app layer rules" {
     assert s.workspace.match_app_layer("firefox").is_none()
     let _ = update_ui(mut s, Msg.RemoveAppLayerRule { idx: 0 }, mut cmds)
     assert s.workspace.app_layer_rules.is_empty()
+}
+
+test "timing studio auto tune staircase undo and bulk apply flow" {
+    let s = AppState.default()
+    let cmds = ui.Cmds.new<Msg>()
+
+    // Open tuner on Key 1 (TapOnly -> opens in Guided mode, ready immediately in CapturingTaps)
+    let _ = update_ui(mut s, Msg.OpenTuner, mut cmds)
+    assert s.tuner.open
+    assert s.tuner.mode == .Guided
+    assert s.tuner.guided_phase == .CapturingTaps
+
+    // Simulated presses preview the oscilloscope without polluting Auto-Tune stats
+    let _ = update_ui(mut s, Msg.TunerSimPress { duration_ms: 450u16 }, mut cmds)
+    assert s.tuner.recommendation().is_none()
+
+    // Capture 5 physical taps (slowest = 120ms -> recommended 150ms)
+    s.tuner.record_physical_press(90u16)
+    s.tuner.record_physical_press(105u16)
+    s.tuner.record_physical_press(120u16)
+    s.tuner.record_physical_press(98u16)
+    s.tuner.record_physical_press(110u16)
+    assert s.tuner.guided_phase == .CapturingHolds
+    assert s.tuner.recommendation() is .Some(rec) && rec.recommended_ms == 150u16
+
+    // Apply recommendation & verify Undo reverts it cleanly
+    let _ = update_ui(mut s, Msg.SetTermMsExact { ms: 150u16 }, mut cmds)
+    assert s.workspace.layers[0].keys[0].term_ms.as_u16() == 150u16
+    assert s.can_undo_binding()
+    let _ = update_ui(mut s, Msg.UndoBinding, mut cmds)
+    assert s.workspace.layers[0].keys[0].term_ms.as_u16() == 200u16
+
+    // Switch to Feel Test (Staircase): TooFast (+40 -> 240), TooSlow (-20 -> 220), FeelsRight
+    let _ = update_ui(mut s, Msg.SetTunerMode { mode: .Staircase }, mut cmds)
+    let _ = update_ui(mut s, Msg.TunerStaircaseTooFast, mut cmds)
+    assert s.workspace.layers[0].keys[0].term_ms.as_u16() == 240u16
+    let _ = update_ui(mut s, Msg.TunerStaircaseTooSlow, mut cmds)
+    assert s.workspace.layers[0].keys[0].term_ms.as_u16() == 220u16
+    let _ = update_ui(mut s, Msg.TunerStaircaseFeelsRight, mut cmds)
+    assert s.tuner.staircase.settled
+
+    // Close tuner
+    let _ = update_ui(mut s, Msg.CloseTuner, mut cmds)
+    assert !s.tuner.open
 }

@@ -14,7 +14,7 @@ permissions:
   contents: write
 
 env:
-  BLOOD_VERSION: "0.0.23"
+  BLOOD_VERSION: "0.0.24"
 
 jobs:
   build-windows:

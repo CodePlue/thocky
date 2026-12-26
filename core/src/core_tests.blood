@@ -1305,3 +1305,108 @@ test "v0.4 via kle physical layout parser and per-device profiles" {
     assert reloaded.load_device_profile("239A:0108")
     assert reloaded.active_layer_idx == 1
 }
+
+test "timing tuner auto tune staircase runtime classification and bulk apply" {
+    // 1. Recommendation uses slowest_tap + 30ms (snapped to 5ms), ignoring simulated presses and long hold dwells
+    let samples: Vec<PressSample> = [
+        PressSample { duration_ms: 82u16, intent: .Tap, simulated: false }
+        PressSample { duration_ms: 112u16, intent: .Tap, simulated: false }
+        PressSample { duration_ms: 95u16, intent: .Tap, simulated: false }
+        PressSample { duration_ms: 480u16, intent: .Tap, simulated: true }
+        PressSample { duration_ms: 550u16, intent: .Hold, simulated: false }
+    ]
+    let rec_opt = compute_tuner_recommendation(samples)
+    assert rec_opt is .Some(rec)
+        && rec.fastest_tap_ms == 82u16
+        && rec.slowest_tap_ms == 112u16
+        && rec.tap_spread_ms == 30u16
+        && rec.shortest_hold_ms == .Some(550u16)
+        && !rec.overlap_warning
+        && rec.recommended_ms == 140u16
+
+    // 2. Overlap warning when slowest tap is close to shortest hold
+    let tight: Vec<PressSample> = [
+        PressSample { duration_ms: 170u16, intent: .Tap, simulated: false }
+        PressSample { duration_ms: 195u16, intent: .Hold, simulated: false }
+    ]
+    let tight_rec = compute_tuner_recommendation(tight)
+    assert tight_rec is .Some(tr) && tr.overlap_warning && tr.recommended_ms == 185u16
+
+    // 3. Staircase probe halves step on direction reversals: 40 -> 20 -> 10 -> 5
+    let sc = StaircaseState.new(200u16)
+    assert sc.too_fast() == 240u16
+    assert sc.too_slow() == 220u16
+    assert sc.too_fast() == 230u16
+    assert sc.too_slow() == 225u16
+
+    // 4. Guided phase auto-starts in CapturingTaps and advances after 5 taps -> 5 holds -> Ready
+    let ts = TunerState.new()
+    let e_tap = KeyEntry.simple("Copy", 0x0106u16, [])
+    ts.open_for(e_tap)
+    assert ts.open && ts.mode == .Guided && ts.guided_phase == .CapturingTaps
+    let i: u64 = 0
+    while i < 5 {
+        ts.record_physical_press(95u16)
+        i += 1
+    }
+    assert ts.guided_phase == .CapturingHolds
+    let j: u64 = 0
+    while j < 5 {
+        ts.record_physical_press(290u16)
+        j += 1
+    }
+    assert ts.guided_phase == .Ready
+
+    // 5. Runtime classification & feel profile
+    let plain_info = ViaProbeInfo {
+        path: "/dev/hidraw0"
+        product_name: "Test"
+        protocol_version: 12u16
+        layer_count: 4
+        macro_count: 16
+        macro_buffer_size: 256
+        vial_protocol: .None
+        tap_dance_count: 0u8
+        vial_uid: ""
+        combo_count: 0u8
+    }
+    let vial_info = ViaProbeInfo {
+        path: "/dev/hidraw0"
+        product_name: "Test"
+        protocol_version: 12u16
+        layer_count: 4
+        macro_count: 16
+        macro_buffer_size: 256
+        vial_protocol: .Some(6u32)
+        tap_dance_count: 8u8
+        vial_uid: "0001"
+        combo_count: 4u8
+    }
+    let plain_via = ConnectionMode.Via { info: move plain_info }
+    let vial_conn = ConnectionMode.Via { info: move vial_info }
+    let ke = KeyEntry.simple("Copy", 0x0106u16, [])
+    assert classify_timing_runtime(plain_via, .Key { index: 0 }, ke) == .PlainViaUntunable
+    assert classify_timing_runtime(vial_conn, .Key { index: 0 }, ke) == .VialOnboard
+    ke.app_mode = .Some(.KeepTap)
+    assert classify_timing_runtime(plain_via, .Key { index: 0 }, ke) == .KeepTapHybrid
+    ke.app_mode = .Some(.AppOnly)
+    assert classify_timing_runtime(plain_via, .Key { index: 0 }, ke) == .HostAppOnly
+    assert TimingRuntime.HostAppOnly.suppresses_actions_while_tuning()
+    assert describe_timing_feel(140u16).label.contains("Hair-trigger")
+    assert describe_timing_feel(200u16).label.contains("Balanced")
+
+    // 6. Bulk apply skips custom-tuned keys and mismatched runtimes
+    let ws = WorkspaceState.default()
+    ws.selected_target = .Key { index: 0 }
+    ws.layers[0].keys[0].app_mode = .Some(.AppOnly)
+    ws.layers[0].keys[0].hold = .Some(GestureAction.new("Undo", 0x011Du16, []))
+    ws.layers[0].keys[1].app_mode = .Some(.AppOnly)
+    ws.layers[0].keys[1].hold = .Some(GestureAction.new("Redo", 0x011Cu16, []))
+    ws.layers[0].keys[2].app_mode = .Some(.AppOnly)
+    ws.layers[0].keys[2].hold = .Some(GestureAction.new("Find", 0x0109u16, []))
+    ws.layers[0].keys[2].term_ms = TappingTermMs.clamped(340u16)
+    ws.layers[0].keys[3].app_mode = .Some(.KeepTap)
+    ws.layers[0].keys[3].double_tap = .Some(GestureAction.new("Cut", 0x011Bu16, []))
+    let elig = eligible_bulk_key_indices(ws, plain_via, .HostAppOnly, TappingTermMs.default())
+    assert elig == [0, 1]
+}

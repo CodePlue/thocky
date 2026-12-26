@@ -1,7 +1,7 @@
 ; Thocky Windows Per-User Installer (Inno Setup 6 — Zero UAC required)
 #define MyAppName "Thocky"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.4.0"
+  #define MyAppVersion "0.4.1"
 #endif
 #define MyAppPublisher "Thocky Contributors"
 #define MyAppURL "https://codeplue.github.io/thocky/"

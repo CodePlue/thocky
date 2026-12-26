@@ -1,0 +1,569 @@
+namespace thocky_core
+
+// Live Gesture Oscilloscope, Guided Auto-Tune v2 & Interactive Staircase Feel Test.
+// Pure, deterministic timing calibration logic — zero UI dependencies.
+
+pub const TUNER_AXIS_MIN_MS: u16 = 50u16
+pub const TUNER_AXIS_MAX_MS: u16 = 1000u16
+pub const TUNER_TAP_SAFETY_MARGIN_MS: u16 = 30u16
+pub const TUNER_HOLD_UPPER_MARGIN_MS: u16 = 25u16
+pub const TUNER_GUIDED_TAP_GOAL: u64 = 5
+pub const TUNER_GUIDED_HOLD_GOAL: u64 = 5
+pub const TUNER_MAX_HISTORY_SAMPLES: u64 = 24
+
+/// Which execution runtime actually governs `term_ms` on the selected key.
+@derive(Copy, Eq)
+pub enum TimingRuntime {
+    /// Key is `AppOnly` on VIA/Vial — host gesture engine executes all gestures and
+    /// safely pauses output while the Timing Studio is open.
+    HostAppOnly
+    /// Key is `KeepTap` hybrid — board sends native Tap while Thocky handles Double Tap / extra Hold.
+    KeepTapHybrid
+    /// Key runs on Vial onboard Tap Dance EEPROM — `term_ms` writes straight to keyboard EEPROM.
+    VialOnboard
+    /// Key runs natively on plain VIA with fixed firmware `TAPPING_TERM` (read-only until App Mode is enabled).
+    PlainViaUntunable
+    /// No board connected — preview/edit local workspace timing.
+    OfflinePreview
+}
+
+pub fn TimingRuntime.can_tune(rt: TimingRuntime) -> bool {
+    rt != .PlainViaUntunable
+}
+
+pub fn TimingRuntime.suppresses_actions_while_tuning(rt: TimingRuntime) -> bool {
+    rt == .HostAppOnly
+}
+
+pub fn TimingRuntime.badge_label(rt: TimingRuntime) -> str {
+    match rt {
+        .HostAppOnly => "Handled by Thocky"
+        .KeepTapHybrid => "Normal tap + Thocky"
+        .VialOnboard => "Saved on keyboard"
+        .PlainViaUntunable => "Fixed by keyboard"
+        .OfflinePreview => "Preview mode"
+    }
+}
+
+pub fn TimingRuntime.pill_label(rt: TimingRuntime) -> str {
+    match rt {
+        .HostAppOnly => "Actions paused"
+        .KeepTapHybrid => "Native tap active"
+        .VialOnboard => "Chip output active"
+        .PlainViaUntunable => "Read-only on chip"
+        .OfflinePreview => "Offline preview"
+    }
+}
+
+pub fn TimingRuntime.explanation(rt: TimingRuntime) -> str {
+    match rt {
+        .HostAppOnly => "Key actions are safely paused while you test — mash your switch freely without typing anything."
+        .KeepTapHybrid => "Tunes your Double Tap and Hold timing. Pressing the key still sends its normal onboard tap."
+        .VialOnboard => "Writes directly to your Vial keyboard's EEPROM. Pressing this key while testing still sends its normal action."
+        .PlainViaUntunable => "Stock VIA uses a fixed firmware hold speed for plain keys. You can still test your tap rhythm below, or switch this key to Thocky App Mode for custom per-key timing."
+        .OfflinePreview => "Plug in a board to measure real switch presses, or pick a feel preset / simulate presses below."
+    }
+}
+
+/// Classify which runtime governs timing for `entry` under `connection` and `target`.
+pub fn classify_timing_runtime(
+    connection: ConnectionMode,
+    target: SelectedTarget,
+    entry: KeyEntry,
+) -> TimingRuntime {
+    if target == .EncoderCw || target == .EncoderCcw {
+        return .PlainViaUntunable
+    }
+    match connection {
+        .Offline => .OfflinePreview
+        .Via { info } => match entry.app_mode {
+            .Some(.AppOnly) => .HostAppOnly
+            .Some(.KeepTap) => .KeepTapHybrid
+            .None => if info.is_vial() && info.tap_dance_count > 0u8 {
+                .VialOnboard
+            } else {
+                .PlainViaUntunable
+            }
+        }
+    }
+}
+
+/// Gesture shape that determines which calibration mode is most natural to open first.
+@derive(Copy, Eq)
+pub enum TunerGestureShape {
+    /// Has Double Tap or Tap+Hold — single-Tap output waits `release + term_ms`.
+    HasDoubleTap
+    /// Hold is a modifier or layer switch — user wants Hold armed promptly at threshold.
+    MomentaryHold
+    /// Hold is a one-shot action (shortcut, macro, media) — guided tap+hold works best.
+    OneShotHold
+    /// Single tap only (no extra gestures bound yet).
+    TapOnly
+}
+
+pub fn classify_gesture_shape(entry: KeyEntry) -> TunerGestureShape {
+    let has_dt = match entry.double_tap {
+        .Some(g) => !g.is_empty()
+        .None => false
+    }
+    let has_th = match entry.tap_hold {
+        .Some(g) => !g.is_empty()
+        .None => false
+    }
+    if has_dt || has_th {
+        return .HasDoubleTap
+    }
+    if entry.hold is .Some(h) {
+        if !h.is_empty() {
+            let qc = h.qmk_code
+            let is_mod_or_layer = try_compile_mod_or_layer_tap(0x0004u16, qc).is_some()
+                || (qc >= 0x00E0u16 && qc <= 0x00E7u16)
+                || (qc >= 0x5220u16 && qc <= 0x522Fu16)
+            if is_mod_or_layer {
+                return .MomentaryHold
+            }
+            return .OneShotHold
+        }
+    }
+    .TapOnly
+}
+
+/// Human-friendly feel descriptor for any millisecond threshold so numbers are immediately intuitive.
+@derive(Eq)
+pub struct FeelProfile {
+    pub label: str
+    pub summary: str
+}
+
+pub fn describe_timing_feel(ms: u16) -> FeelProfile {
+    if ms < 150u16 {
+        FeelProfile {
+            label: "⚡ Hair-trigger"
+            summary: "Ultra-snappy holds for very fast, light taps"
+        }
+    } else if ms <= 190u16 {
+        FeelProfile {
+            label: "✦ Crisp"
+            summary: "Quick holds with rare accidental triggers"
+        }
+    } else if ms <= 240u16 {
+        FeelProfile {
+            label: "● Balanced"
+            summary: "Comfortable everyday rhythm for most hands"
+        }
+    } else if ms <= 340u16 {
+        FeelProfile {
+            label: "◎ Deliberate"
+            summary: "Forgiving taps with intentional, unhurried holds"
+        }
+    } else {
+        FeelProfile {
+            label: "◐ Relaxed"
+            summary: "Zero accidental holds — ideal for heavier presses"
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum TunerMode {
+    /// Guided Auto-Tune: capture 5 natural taps (+ optional 5 holds as upper-bound sanity check).
+    Guided
+    /// Interactive Staircase Probe: binary-search feel test ("Too fast / Feels right / Too slow").
+    Staircase
+}
+
+@derive(Copy, Eq)
+pub enum GuidedPhase {
+    Idle
+    CapturingTaps
+    CapturingHolds
+    Ready
+}
+
+@derive(Copy, Eq)
+pub enum SampleIntent {
+    Tap
+    Hold
+    FreeTest
+}
+
+@derive(Copy, Eq)
+pub struct PressSample {
+    pub duration_ms: u16
+    pub intent: SampleIntent
+    /// Simulated button presses preview the oscilloscope but NEVER pollute Auto-Tune math.
+    pub simulated: bool
+}
+
+@derive(Copy, Eq)
+pub struct AutoTuneRecommendation {
+    pub recommended_ms: u16
+    pub fastest_tap_ms: u16
+    pub slowest_tap_ms: u16
+    pub tap_spread_ms: u16
+    pub shortest_hold_ms: Option<u16>
+    pub headroom_ms: Option<u16>
+    pub overlap_warning: bool
+    pub tap_count: u64
+    pub hold_count: u64
+}
+
+pub fn AutoTuneRecommendation.confidence_label(rec: AutoTuneRecommendation) -> str {
+    if rec.overlap_warning {
+        "Tight margin"
+    } else if rec.tap_count >= TUNER_GUIDED_TAP_GOAL && rec.hold_count >= 2 {
+        "High confidence"
+    } else if rec.tap_count >= TUNER_GUIDED_TAP_GOAL {
+        "Ready to apply"
+    } else if rec.tap_count >= 3 {
+        "Good estimate"
+    } else {
+        "Keep tapping…"
+    }
+}
+
+/// Snap any millisecond value to the nearest 5 ms within legal `TappingTermMs` bounds (50–1000 ms).
+pub fn snap_to_5ms(ms: u16) -> u16 {
+    let clamped = if ms < TUNER_AXIS_MIN_MS {
+        TUNER_AXIS_MIN_MS
+    } else if ms > TUNER_AXIS_MAX_MS {
+        TUNER_AXIS_MAX_MS
+    } else {
+        ms
+    }
+    let rounded = ((clamped.to_u64() + 2) / 5) * 5
+    let r16 = rounded.to_u16()
+    if r16 < TUNER_AXIS_MIN_MS {
+        TUNER_AXIS_MIN_MS
+    } else if r16 > TUNER_AXIS_MAX_MS {
+        TUNER_AXIS_MAX_MS
+    } else {
+        r16
+    }
+}
+
+/// Compute Auto-Tune recommendation strictly from physical samples.
+///
+/// Uses `slowest_tap + 30 ms` safety margin (NOT tap/hold midpoint, because hold dwell is
+/// arbitrary and midpoint biases thresholds sluggishly). Hold samples act only as an
+/// upper-bound sanity check to warn if taps and holds are too close together.
+pub fn compute_tuner_recommendation(samples: Vec<PressSample>) -> Option<AutoTuneRecommendation> {
+    let tap_count: u64 = 0
+    let hold_count: u64 = 0
+    let fastest_tap: u16 = 65_535u16
+    let slowest_tap: u16 = 0u16
+    let shortest_hold: Option<u16> = .None
+
+    for s in samples {
+        if s.simulated {
+            continue
+        }
+        if s.intent == .Tap {
+            tap_count += 1
+            if s.duration_ms < fastest_tap { fastest_tap = s.duration_ms }
+            if s.duration_ms > slowest_tap { slowest_tap = s.duration_ms }
+        } else if s.intent == .Hold {
+            hold_count += 1
+            shortest_hold = match shortest_hold {
+                .None => .Some(s.duration_ms)
+                .Some(cur) => .Some(if s.duration_ms < cur { s.duration_ms } else { cur })
+            }
+        }
+    }
+
+    if tap_count == 0 {
+        return .None
+    }
+
+    let raw_target: u64 = slowest_tap.to_u64() + TUNER_TAP_SAFETY_MARGIN_MS.to_u64()
+    let overlap_warning = false
+    let adjusted: u64 = match shortest_hold {
+        .Some(min_h) => {
+            let min_h_u64 = min_h.to_u64()
+            let upper_safe: u64 = if min_h_u64 > TUNER_HOLD_UPPER_MARGIN_MS.to_u64() {
+                min_h_u64 - TUNER_HOLD_UPPER_MARGIN_MS.to_u64()
+            } else {
+                0
+            }
+            if raw_target > upper_safe {
+                overlap_warning = true
+                let floor_val = slowest_tap.to_u64() + 15
+                let capped = if upper_safe > floor_val { upper_safe } else { floor_val }
+                if raw_target < capped { raw_target } else { capped }
+            } else {
+                raw_target
+            }
+        }
+        .None => raw_target
+    }
+
+    let rec_ms = snap_to_5ms(if adjusted > 1000 { 1000u16 } else { adjusted.to_u16() })
+    let headroom_ms: Option<u16> = match shortest_hold {
+        .Some(min_h) => if min_h > rec_ms { Option<u16>.Some(min_h - rec_ms) } else { Option<u16>.Some(0u16) }
+        .None => Option<u16>.None
+    }
+    let spread = if slowest_tap >= fastest_tap { slowest_tap - fastest_tap } else { 0u16 }
+
+    .Some(AutoTuneRecommendation {
+        recommended_ms: rec_ms
+        fastest_tap_ms: fastest_tap
+        slowest_tap_ms: slowest_tap
+        tap_spread_ms: spread
+        shortest_hold_ms: shortest_hold
+        headroom_ms
+        overlap_warning
+        tap_count
+        hold_count
+    })
+}
+
+/// Interactive binary-search staircase probe for momentary holds and double-tap keys.
+@derive(Copy, Eq)
+pub struct StaircaseState {
+    pub candidate_ms: u16
+    pub step_ms: u16
+    pub last_direction: i8
+    pub trials: u64
+    pub settled: bool
+}
+
+pub fn StaircaseState.new(initial_ms: u16) -> StaircaseState {
+    StaircaseState {
+        candidate_ms: snap_to_5ms(initial_ms)
+        step_ms: 40u16
+        last_direction: 0i8
+        trials: 0
+        settled: false
+    }
+}
+
+priv fn StaircaseState.step(mut sc: StaircaseState, dir: i8) -> u16 {
+    sc.settled = false
+    sc.trials += 1
+    if sc.last_direction != 0i8 && sc.last_direction != dir {
+        let half = sc.step_ms / 2u16
+        sc.step_ms = if half < 5u16 { 5u16 } else { half }
+    }
+    sc.last_direction = dir
+    let cur = sc.candidate_ms.to_i64()
+    let delta = dir.to_i64() * sc.step_ms.to_i64()
+    let next = cur + delta
+    let clamped = if next < TUNER_AXIS_MIN_MS.to_i64() {
+        TUNER_AXIS_MIN_MS
+    } else if next > TUNER_AXIS_MAX_MS.to_i64() {
+        TUNER_AXIS_MAX_MS
+    } else {
+        next.to_u16()
+    }
+    sc.candidate_ms = snap_to_5ms(clamped)
+    sc.candidate_ms
+}
+
+/// User reports false holds ("Too fast") -> raise threshold.
+pub fn StaircaseState.too_fast(mut sc: StaircaseState) -> u16 {
+    sc.step(1i8)
+}
+
+/// User reports sluggish holds / delayed taps ("Too slow") -> lower threshold.
+pub fn StaircaseState.too_slow(mut sc: StaircaseState) -> u16 {
+    sc.step(-1i8)
+}
+
+pub fn StaircaseState.mark_settled(mut sc: StaircaseState) {
+    sc.settled = true
+}
+
+/// Return key indices on the active layer eligible for safe "Apply to all default keys".
+/// Only updates keys that are still at default (200 ms) or at `previous_term_ms`, share
+/// the exact same `TimingRuntime`, and have extra gestures (or are the currently selected key).
+pub fn eligible_bulk_key_indices(
+    ws: WorkspaceState,
+    connection: ConnectionMode,
+    source_runtime: TimingRuntime,
+    previous_term_ms: TappingTermMs,
+) -> Vec<u64> {
+    if !source_runtime.can_tune() {
+        return []
+    }
+    if ws.layers.is_empty() {
+        return []
+    }
+    let layer = ws.layers[ws.clamped_layer_idx()]
+    let hw_layout = ws.layout()
+    let max_k = hw_layout.rows * hw_layout.cols
+    let total = if max_k < layer.keys.len() { max_k } else { layer.keys.len() }
+    let out: Vec<u64> = []
+    let idx: u64 = 0
+    while idx < total {
+        let entry = layer.keys[idx]
+        let target = SelectedTarget.Key { index: idx }
+        let rt = classify_timing_runtime(connection, target, entry)
+        if rt == source_runtime {
+            let is_selected = ws.selected_target == target
+            let is_default_or_prev = entry.term_ms == TappingTermMs.default()
+                || entry.term_ms == previous_term_ms
+            let has_timing_gestures = entry.has_extra_gestures()
+                || (source_runtime == .HostAppOnly && needs_host_gestures_on_plain_via(entry))
+            if is_selected || (is_default_or_prev && has_timing_gestures) {
+                out.push(idx)
+            }
+        }
+        idx += 1
+    }
+    out
+}
+
+/// Transient session state for the Live Gesture Oscilloscope & Auto-Tune Studio.
+pub struct TunerState {
+    pub open: bool
+    pub mode: TunerMode
+    pub guided_phase: GuidedPhase
+    pub samples: Vec<PressSample>
+    pub staircase: StaircaseState
+    /// Original `term_ms` when the tuner opened (used for safe "Apply to all default keys").
+    pub initial_term_ms: TappingTermMs
+    /// Live elapsed ms of an active physical key press (updated each tick).
+    pub active_press_ms: Option<u16>
+    /// Last completed press (physical or simulated) for instant visual verdict readout.
+    pub last_completed: Option<PressSample>
+    /// Observed HID poll cadence in ms (e.g. 12 ms).
+    pub observed_interval_ms: Option<u16>
+}
+
+pub fn TunerState.new() -> TunerState {
+    TunerState {
+        open: false
+        mode: .Guided
+        guided_phase: .Idle
+        samples: []
+        staircase: StaircaseState.new(200u16)
+        initial_term_ms: TappingTermMs.default()
+        active_press_ms: .None
+        last_completed: .None
+        observed_interval_ms: .None
+    }
+}
+
+/// Open the Timing Studio tailored to `entry`.
+/// Guided mode auto-starts directly into `CapturingTaps` so the user's very first press counts immediately!
+pub fn TunerState.open_for(mut t: TunerState, entry: KeyEntry) {
+    let shape = classify_gesture_shape(entry)
+    t.open = true
+    t.mode = match shape {
+        .MomentaryHold | .HasDoubleTap => .Staircase
+        .OneShotHold | .TapOnly => .Guided
+    }
+    // Ready to capture taps immediately when in Guided mode (zero extra "Start" click required!)
+    t.guided_phase = if t.mode == .Guided { .CapturingTaps } else { .Idle }
+    t.samples = []
+    t.initial_term_ms = entry.term_ms
+    t.staircase = StaircaseState.new(entry.term_ms.as_u16())
+    t.active_press_ms = .None
+    t.last_completed = .None
+}
+
+pub fn TunerState.close(mut t: TunerState) {
+    t.open = false
+    t.active_press_ms = .None
+}
+
+pub fn TunerState.start_guided(mut t: TunerState) {
+    t.mode = .Guided
+    t.guided_phase = .CapturingTaps
+    t.samples = []
+    t.last_completed = .None
+}
+
+pub fn TunerState.switch_mode(mut t: TunerState, mode: TunerMode) {
+    t.mode = mode
+    if mode == .Guided && t.guided_phase == .Idle {
+        t.guided_phase = .CapturingTaps
+    }
+}
+
+pub fn TunerState.clear_samples(mut t: TunerState) {
+    t.samples = []
+    t.last_completed = .None
+    if t.mode == .Guided {
+        t.guided_phase = .CapturingTaps
+    }
+}
+
+pub fn TunerState.physical_tap_count(t: TunerState) -> u64 {
+    let n: u64 = 0
+    for s in t.samples {
+        if !s.simulated && s.intent == .Tap {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn TunerState.physical_hold_count(t: TunerState) -> u64 {
+    let n: u64 = 0
+    for s in t.samples {
+        if !s.simulated && s.intent == .Hold {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn TunerState.push_sample_capped(mut t: TunerState, sample: PressSample) {
+    t.last_completed = .Some(sample)
+    t.samples.push(sample)
+    if t.samples.len() > TUNER_MAX_HISTORY_SAMPLES {
+        let drop_n = t.samples.len() - TUNER_MAX_HISTORY_SAMPLES
+        let trimmed: Vec<PressSample> = []
+        let i = drop_n
+        while i < t.samples.len() {
+            trimmed.push(t.samples[i])
+            i += 1
+        }
+        t.samples = move trimmed
+    }
+}
+
+pub fn TunerState.record_physical_press(mut t: TunerState, duration_ms: u16) {
+    if duration_ms < 15u16 {
+        return
+    }
+    let clamped = if duration_ms > TUNER_AXIS_MAX_MS { TUNER_AXIS_MAX_MS } else { duration_ms }
+    let intent = if t.mode == .Guided {
+        match t.guided_phase {
+            .CapturingTaps => SampleIntent.Tap
+            .CapturingHolds => SampleIntent.Hold
+            _ => SampleIntent.FreeTest
+        }
+    } else {
+        SampleIntent.FreeTest
+    }
+    t.push_sample_capped(PressSample {
+        duration_ms: clamped
+        intent
+        simulated: false
+    })
+    if t.mode == .Guided {
+        if t.guided_phase == .CapturingTaps && t.physical_tap_count() >= TUNER_GUIDED_TAP_GOAL {
+            t.guided_phase = .CapturingHolds
+        } else if t.guided_phase == .CapturingHolds && t.physical_hold_count() >= TUNER_GUIDED_HOLD_GOAL {
+            t.guided_phase = .Ready
+        }
+    }
+}
+
+pub fn TunerState.record_simulated_press(mut t: TunerState, duration_ms: u16) {
+    if duration_ms < 15u16 {
+        return
+    }
+    let clamped = if duration_ms > TUNER_AXIS_MAX_MS { TUNER_AXIS_MAX_MS } else { duration_ms }
+    t.push_sample_capped(PressSample {
+        duration_ms: clamped
+        intent: .FreeTest
+        simulated: true
+    })
+}
+
+pub fn TunerState.recommendation(t: TunerState) -> Option<AutoTuneRecommendation> {
+    compute_tuner_recommendation(t.samples)
+}

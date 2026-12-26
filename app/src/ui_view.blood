@@ -240,6 +240,8 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
         // Modal dialogs (overlaid cleanly on top of workspace)
         if s.pending_binding is .Some(candidate) {
             draw_app_gesture_dialog(candidate, mut v, c)
+        } else if s.tuner.open {
+            draw_tuner_dialog(s, mut v, c)
         } else if s.packs_modal_open {
             draw_packs_dialog(mut v, c)
         } else if s.devices_modal_open {
@@ -1319,6 +1321,9 @@ priv fn draw_key_mode_body(s: AppState, mut v: ui.View<Msg>, c: Palette, compact
             if !show_strip && s.supports_gesture(.DoubleTap) {
                 action_btn(mut v, "btn-expand-gestures", "+ Extra gestures", false, false, 40.0, c, Msg.ExpandGestures)
             }
+            if s.supports_gesture(.Hold) {
+                action_btn(mut v, "btn-open-tuner", "⏱ Auto-Tune", false, false, 40.0, c, Msg.OpenTuner)
+            }
             action_btn(mut v, "mode-macro", "Macro", false, false, 40.0, c, Msg.SetActionMode { mode: .Macro })
             if current.is_some() {
                 ghost_btn(mut v, "btn-test-action", "▶ Test", false, 40.0, c, Msg.TestActiveAction)
@@ -1332,13 +1337,15 @@ priv fn draw_key_mode_body(s: AppState, mut v: ui.View<Msg>, c: Palette, compact
             }
         }
 
-        // Tap speed control + Live Hold Rhythm Bar + "Match my press" calibration
+        // Tap speed control + Live Hold Rhythm Bar + Feel Badge + Auto-Tune Studio launcher
         let can_tune_term = show_strip && (!s.connection.basic_via_only() || entry.app_mode.is_some())
         if can_tune_term {
+            let term_u16 = entry.term_ms.as_u16()
             let term_u64 = entry.term_ms.as_u64()
+            let feel = thocky_core.describe_timing_feel(term_u16)
             let live_ms: u64 = if s.press_elapsed_ms > 0 { s.press_elapsed_ms } else { s.last_hold_ms ?? 0 }
             let is_hold = live_ms >= term_u64
-            let bar_col = if is_hold { c.violet } else { c.emerald }
+            let bar_col = if is_hold { c.emerald } else { c.accent }
             let max_scale = if term_u64 * 2 > 600 { term_u64 * 2 } else { 600 }
             let fill_px: f32 = if live_ms == 0 { 0.0 } else {
                 let ratio = live_ms.to_f32() / max_scale.to_f32()
@@ -1358,18 +1365,18 @@ priv fn draw_key_mode_body(s: AppState, mut v: ui.View<Msg>, c: Palette, compact
                     v.text("tap-speed-lbl", "Tap speed", ts_st)
                     action_btn(mut v, "btn-term-minus", "−", false, false, 34.0, c, Msg.AdjustTermMs { delta: -25 })
                     let ms_st = txt_style(mut v, 13.0, ui.FACE_MONO, c.text)
-                    v.text("tap-speed-val", "${entry.term_ms.as_u16()} ms", ms_st)
+                    v.text("tap-speed-val", "${term_u16} ms", ms_st)
                     action_btn(mut v, "btn-term-plus", "+", false, false, 34.0, c, Msg.AdjustTermMs { delta: 25 })
+                    let fl_st = txt_style(mut v, 12.0, ui.FACE_SEMIBOLD, c.accent)
+                    v.text("tap-feel-lbl", feel.label, fl_st)
+                    v.spacer("tap-sp", .Fill, .Fixed { pt: 1.0 })
                     if s.press_elapsed_ms > 0 {
                         let p_st = txt_style(mut v, 12.0, ui.FACE_MONO, bar_col)
                         v.text("tap-live-hold", "Holding: ${s.press_elapsed_ms} ms", p_st)
                     } else if s.last_hold_ms is .Some(ms) {
-                        let kind_txt = if ms >= term_u64 { "Hold" } else { "Tap" }
-                        let p_st = txt_style(mut v, 12.0, ui.FACE_MONO, bar_col)
-                        v.text("tap-last-hold", "Last press: ${ms} ms ($kind_txt)", p_st)
-                        v.spacer("tap-sp", .Fill, .Fixed { pt: 1.0 })
-                        ghost_btn(mut v, "btn-match-press", "Match my press", false, 32.0, c, Msg.MatchLastPress)
+                        ghost_btn(mut v, "btn-match-press", "Match ${ms} ms", false, 32.0, c, Msg.MatchLastPress)
                     }
+                    ghost_btn(mut v, "btn-open-tuner-inline", "⏱ Studio", false, 32.0, c, Msg.OpenTuner)
                 }
                 let track_st = v.style(ui.Style { bg: .Some(c.bg), border: .Some(c.border), border_w: 1.0, radius: 5.0 })
                 v.row("tap-rhythm-track", ui.Box { w: .Fixed { pt: 240.0 }, h: .Fixed { pt: 8.0 }, style: track_st }) { mut v =>
@@ -2653,6 +2660,513 @@ priv fn draw_packs_body(mut v: ui.View<Msg>, c: Palette) {
 priv fn draw_packs_dialog(mut v: ui.View<Msg>, c: Palette) {
     draw_modal_dialog(mut v, "packs-dialog", "✦ Starter Packs", 500.0, c, Msg.ClosePacks) { mut v =>
         draw_packs_body(mut v, c)
+    }
+}
+
+// ── Live Gesture Oscilloscope, Guided Auto-Tune v2 & Feel Test Studio ───
+
+priv fn tuner_ms_to_px(ms: u16, track_w: f32) -> f32 {
+    let min_f = thocky_core.TUNER_AXIS_MIN_MS.to_f32()
+    let max_f = thocky_core.TUNER_AXIS_MAX_MS.to_f32()
+    let v = ms.to_f32()
+    let clamped = if v < min_f { min_f } else if v > max_f { max_f } else { v }
+    let ratio = (clamped - min_f) / (max_f - min_f)
+    let px = ratio * track_w
+    if px < 0.0 { 0.0 } else if px > track_w { track_w } else { px }
+}
+
+priv fn draw_progress_dots(
+    mut v: ui.View<Msg>,
+    key: str,
+    filled: u64,
+    goal: u64,
+    active_col: ui.Color,
+    c: Palette,
+) {
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+        let i: u64 = 0
+        while i < goal {
+            let done = i < filled
+            let dot_st = v.style(ui.Style {
+                bg: .Some(if done { active_col } else { c.surface_alt })
+                border: .Some(if done { active_col } else { c.border_strong })
+                border_w: 1.5
+                radius: 5.0
+            })
+            v.rect("$key-d-$i", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: dot_st })
+            i += 1
+        }
+    }
+}
+
+priv fn draw_tuner_dialog(s: AppState, mut v: ui.View<Msg>, c: Palette) {
+    let entry = s.workspace.selected_entry_cloned()
+    let key_title = match s.workspace.selected_target {
+        .Key { index } => "⏱ Timing & Auto-Tune · Key ${index + 1} (${truncate_chars(entry.display_label(), 16)})"
+        .EncoderPress => "⏱ Timing & Auto-Tune · Knob Push (${truncate_chars(entry.display_label(), 16)})"
+        .EncoderCw => "⏱ Timing & Auto-Tune · Knob Right"
+        .EncoderCcw => "⏱ Timing & Auto-Tune · Knob Left"
+    }
+    let panel_w: f32 = if s.window_w - 48.0 < 620.0 { s.window_w - 48.0 } else { 620.0 }
+    let max_body_h: f32 = if s.window_h - 140.0 < 560.0 { s.window_h - 140.0 } else { 560.0 }
+    let track_w: f32 = if panel_w - 66.0 > 320.0 { panel_w - 66.0 } else { 320.0 }
+
+    draw_modal_dialog(mut v, "tuner-dialog", key_title, panel_w, c, Msg.CloseTuner) { mut v =>
+        v.scroll("tuner-scroll", ui.Box { w: .Fill, h: .Hug, max_h: max_body_h }) { mut v =>
+            draw_tuner_body(s, entry, track_w, mut v, c)
+        }
+    }
+}
+
+priv fn draw_tuner_body(
+    s: AppState,
+    entry: thocky_core.KeyEntry,
+    track_w: f32,
+    mut v: ui.View<Msg>,
+    c: Palette,
+) {
+    let rt = s.timing_runtime()
+    let shape = thocky_core.classify_gesture_shape(entry)
+    let can_tune = rt.can_tune()
+    let term_ms = entry.term_ms.as_u16()
+    let feel = thocky_core.describe_timing_feel(term_ms)
+    let has_double_stage = shape == .HasDoubleTap
+
+    v.col("tuner-body", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+        // 1. Runtime & Action-Pause Honesty Banner
+        let rt_col = match rt {
+            .HostAppOnly => c.emerald
+            .KeepTapHybrid | .VialOnboard => c.amber
+            .PlainViaUntunable | .OfflinePreview => c.muted
+        }
+        let banner_st = v.style(ui.Style {
+            bg: .Some(rt_col.with_alpha(0.11))
+            border: .Some(rt_col.with_alpha(0.40))
+            border_w: 1.0
+            radius: 10.0
+            pad: ui.Insets.xy(12.0, 9.0)
+        })
+        v.row("tuner-rt-banner", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: banner_st }) { mut v =>
+            let dot_st = v.style(ui.Style { bg: .Some(rt_col), radius: 4.5 })
+            v.rect("tuner-rt-dot", ui.Box { w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 9.0 }, style: dot_st })
+            v.col("tuner-rt-txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                v.row("tuner-rt-top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    let b_st = txt_style(mut v, 13.0, ui.FACE_BOLD, c.text)
+                    v.text("tuner-rt-name", rt.badge_label(), b_st)
+                    let pill_st = v.style(ui.Style {
+                        bg: .Some(rt_col.with_alpha(0.18))
+                        radius: 6.0
+                        pad: ui.Insets.xy(7.0, 2.0)
+                    })
+                    v.row("tuner-rt-pill", ui.Box { w: .Hug, h: .Hug, style: pill_st }) { mut v =>
+                        let pl_st = txt_style(mut v, 10.5, ui.FACE_MONO, rt_col)
+                        v.text("tuner-rt-pl", rt.pill_label(), pl_st)
+                    }
+                }
+                let ex_st = txt_style(mut v, 11.5, ui.FACE_REGULAR, c.muted)
+                v.text("tuner-rt-ex", rt.explanation(), ex_st)
+            }
+            if rt == .PlainViaUntunable && s.supports_gesture(.Hold) {
+                action_btn(mut v, "btn-tuner-enable-app", "Unlock Timing", true, false, 34.0, c, Msg.EnableTunerAppMode)
+            }
+        }
+
+        // 2. Live 50–1000 ms Gesture Oscilloscope Card
+        let card_st = v.style(ui.Style {
+            bg: .Some(c.chassis)
+            border: .Some(c.border)
+            border_w: 1.0
+            radius: 10.0
+            pad: ui.Insets.xy(12.0, 10.0)
+        })
+        let thresh_px = tuner_ms_to_px(term_ms, track_w)
+        let hold_zone_px = if track_w > thresh_px { track_w - thresh_px } else { 0.0 }
+        let live_opt = s.tuner.active_press_ms
+        let cadence_lbl = match s.tuner.observed_interval_ms {
+            .Some(dt) => "Accuracy: ±${dt} ms"
+            .None => "Press your key to measure"
+        }
+        let live_readout = match live_opt {
+            .Some(ms) if ms >= term_ms => "Holding: ${ms} ms → HOLD ARMED"
+            .Some(ms) => "Holding: ${ms} ms (Tap zone)"
+            .None => match s.tuner.last_completed {
+                .Some(last) => {
+                    let verdict = if last.duration_ms >= term_ms { "HOLD" } else { "TAP" }
+                    if last.simulated {
+                        "Preview: ${last.duration_ms} ms → $verdict (simulated · not counted)"
+                    } else {
+                        "✓ Last press: ${last.duration_ms} ms → $verdict"
+                    }
+                }
+                .None => "Tap or hold your physical switch to see your live rhythm."
+            }
+        }
+        let readout_col = match live_opt {
+            .Some(ms) if ms >= term_ms => c.emerald
+            .Some(_) => c.accent
+            .None => match s.tuner.last_completed {
+                .Some(last) if !last.simulated && last.duration_ms >= term_ms => c.emerald
+                .Some(last) if !last.simulated => c.accent
+                _ => c.text
+            }
+        }
+
+        v.col("tuner-osc-card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+            v.row("tuner-osc-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                let ro_st = txt_style(mut v, 12.5, ui.FACE_BOLD, readout_col)
+                v.text("tuner-readout", live_readout, ro_st)
+                v.spacer("tuner-oh-sp", .Fill, .Fixed { pt: 1.0 })
+                let fl_pill = v.style(ui.Style {
+                    bg: .Some(c.accent_dim)
+                    border: .Some(c.accent.with_alpha(0.5))
+                    border_w: 1.0
+                    radius: 6.0
+                    pad: ui.Insets.xy(7.0, 2.0)
+                })
+                v.row("tuner-feel-pill", ui.Box { w: .Hug, h: .Hug, style: fl_pill }) { mut v =>
+                    let fp_st = txt_style(mut v, 11.0, ui.FACE_SEMIBOLD, c.accent)
+                    v.text("tuner-fp-txt", "${feel.label} · ${term_ms} ms", fp_st)
+                }
+            }
+
+            // Oscilloscope track: left TAP zone | threshold line | right HOLD zone + live growing bar
+            let track_shell_st = v.style(ui.Style {
+                bg: .Some(c.bg)
+                border: .Some(c.border_strong)
+                border_w: 1.0
+                radius: 10.0
+            })
+            v.stack("tuner-track", ui.Box { w: .Fixed { pt: track_w }, h: .Fixed { pt: 58.0 }, style: track_shell_st }) { mut v =>
+                // Split TAP / HOLD background zones
+                v.row("tuner-zones", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    let tap_z_st = v.style(ui.Style { bg: .Some(c.accent.with_alpha(0.14)), pad: ui.Insets.xy(8.0, 6.0) })
+                    v.col("tuner-tap-zone", ui.Box { w: .Fixed { pt: thresh_px }, h: .Fill, style: tap_z_st }) { mut v =>
+                        let tz_st = txt_style(mut v, 10.0, ui.FACE_MONO, c.accent)
+                        v.text("tz-lbl", "TAP", tz_st)
+                    }
+                    let line_st = v.style(ui.Style { bg: .Some(c.accent) })
+                    v.rect("tuner-thresh-line", ui.Box { w: .Fixed { pt: 2.5 }, h: .Fill, style: line_st })
+                    let hold_z_st = v.style(ui.Style { bg: .Some(c.emerald.with_alpha(0.11)), pad: ui.Insets.xy(8.0, 6.0) })
+                    let rem_w = if hold_zone_px > 2.5 { hold_zone_px - 2.5 } else { 0.0 }
+                    v.col("tuner-hold-zone", ui.Box { w: .Fixed { pt: rem_w }, h: .Fill, style: hold_z_st }) { mut v =>
+                        let hz_st = txt_style(mut v, 10.0, ui.FACE_MONO, c.emerald)
+                        v.text("hz-lbl", "HOLD (≥ ${term_ms} ms)", hz_st)
+                    }
+                }
+
+                // Live growing press bar (or last completed press ghost bar)
+                let bar_ms: u16 = match live_opt {
+                    .Some(ms) => ms
+                    .None => match s.tuner.last_completed {
+                        .Some(last) => last.duration_ms
+                        .None => 0u16
+                    }
+                }
+                if bar_ms > 0u16 {
+                    let bar_px = tuner_ms_to_px(bar_ms, track_w)
+                    let draw_px = if bar_px < 6.0 { 6.0 } else { bar_px }
+                    let crossed = bar_ms >= term_ms
+                    let alpha: f32 = if live_opt.is_some() { 0.72 } else { 0.34 }
+                    let fill_col = if crossed { c.emerald.with_alpha(alpha) } else { c.accent.with_alpha(alpha) }
+                    v.col("tuner-bar-wrap", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(0.0, 26.0) }) { mut v =>
+                        let b_st = v.style(ui.Style { bg: .Some(fill_col), radius: 4.0 })
+                        v.rect("tuner-live-bar", ui.Box { w: .Fixed { pt: draw_px }, h: .Fixed { pt: 16.0 }, style: b_st })
+                    }
+                }
+            }
+
+            // Scale axis row
+            v.row("tuner-axis", ui.Box { w: .Fixed { pt: track_w }, h: .Hug, align: .Center }) { mut v =>
+                let ax_st = txt_style(mut v, 10.0, ui.FACE_MONO, c.muted)
+                v.text("ax-50", "50 ms", ax_st)
+                v.spacer("ax-s1", .Fill, .Fixed { pt: 1.0 })
+                v.text("ax-250", "250", ax_st)
+                v.spacer("ax-s2", .Fill, .Fixed { pt: 1.0 })
+                v.text("ax-500", "500", ax_st)
+                v.spacer("ax-s3", .Fill, .Fixed { pt: 1.0 })
+                v.text("ax-750", "750", ax_st)
+                v.spacer("ax-s4", .Fill, .Fixed { pt: 1.0 })
+                v.text("ax-1000", "1000 ms", ax_st)
+            }
+
+            // Fire summary + feel summary + accuracy
+            let fire_note = if has_double_stage {
+                "Hold arms at ${term_ms} ms · Double-tap window: release + ${term_ms} ms · $cadence_lbl"
+            } else {
+                "${feel.summary} · $cadence_lbl"
+            }
+            let fn_st = txt_style(mut v, 11.0, ui.FACE_REGULAR, c.muted)
+            v.text("tuner-fire-note", fire_note, fn_st)
+
+            // Recent press chips + quick preview buttons
+            v.row("tuner-samples-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                if s.tuner.samples.is_empty() {
+                    let hint_st = txt_style(mut v, 11.0, ui.FACE_REGULAR, c.muted)
+                    v.text("tuner-no-samples", "No presses captured yet — try Sim Tap / Sim Hold to preview.", hint_st)
+                } else {
+                    let total = s.tuner.samples.len()
+                    let start: u64 = if total > 6 { total - 6 } else { 0 }
+                    let si = start
+                    while si < total {
+                        let samp = s.tuner.samples[si]
+                        let (chip_bg, chip_bd, chip_fg) = if samp.simulated {
+                            (c.surface, c.border_strong, c.muted)
+                        } else if samp.intent == .Hold || samp.duration_ms >= term_ms {
+                            (c.emerald.with_alpha(0.16), c.emerald.with_alpha(0.5), c.emerald)
+                        } else {
+                            (c.accent.with_alpha(0.16), c.accent.with_alpha(0.5), c.accent)
+                        }
+                        let ch_st = v.style(ui.Style {
+                            bg: .Some(chip_bg)
+                            border: .Some(chip_bd)
+                            border_w: 1.0
+                            radius: 6.0
+                            pad: ui.Insets.xy(6.0, 2.0)
+                        })
+                        v.row("tuner-chip-$si", ui.Box { w: .Hug, h: .Hug, style: ch_st }) { mut v =>
+                            let ct_st = txt_style(mut v, 10.5, ui.FACE_MONO, chip_fg)
+                            let tag = if samp.simulated { "~${samp.duration_ms}ms" } else { "${samp.duration_ms}ms" }
+                            v.text("tuner-ch-t-$si", tag, ct_st)
+                        }
+                        si += 1
+                    }
+                }
+                v.spacer("tuner-sm-sp", .Fill, .Fixed { pt: 1.0 })
+                ghost_btn(mut v, "btn-tuner-sim-tap", "Sim Tap", true, 28.0, c, Msg.TunerSimPress { duration_ms: 95u16 })
+                ghost_btn(mut v, "btn-tuner-sim-hold", "Sim Hold", true, 28.0, c, Msg.TunerSimPress { duration_ms: 290u16 })
+                if !s.tuner.samples.is_empty() {
+                    ghost_btn(mut v, "btn-tuner-clear", "Clear", true, 28.0, c, Msg.ClearTunerSamples)
+                }
+            }
+        }
+
+        // 3. Tactile Presets & Direct Precision Controls
+        v.col("tuner-ctrl-card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+            let presets: [u16; 6] = [140u16, 175u16, 200u16, 250u16, 350u16, 500u16]
+            v.row("tuner-presets", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                for p_ms in presets {
+                    let active = term_ms == p_ms
+                    let pst = pill_btn_style(
+                        mut v,
+                        if active { c.accent_dim } else { c.surface },
+                        c.keycap_hover,
+                        if active { c.accent } else { c.border },
+                        c.accent,
+                        if !can_tune { c.muted.with_alpha(0.5) } else if active { c.accent } else { c.text },
+                        11.5,
+                        if active { ui.FACE_BOLD } else { ui.FACE_MONO },
+                        8.0,
+                    )
+                    let p_msg = if can_tune { Msg.SetTermMsExact { ms: p_ms } } else { Msg.Noop }
+                    v.button_box("tuner-pre-$p_ms", "${p_ms} ms", .Fill, .Fixed { pt: 32.0 }, pst, move p_msg)
+                }
+            }
+
+            let ms_fld_st = v.style(ui.Style {
+                bg: .Some(c.surface)
+                border: .Some(c.border_strong)
+                border_w: 1.0
+                color: .Some(c.text)
+                radius: 8.0
+                pad: ui.Insets.xy(8.0, 5.0)
+            })
+            v.row("tuner-direct", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                action_btn(mut v, "tuner-m25", "−25", false, !can_tune, 34.0, c, Msg.AdjustTermMs { delta: -25 })
+                action_btn(mut v, "tuner-m5", "−5", false, !can_tune, 34.0, c, Msg.AdjustTermMs { delta: -5 })
+                v.field(
+                    "input-tuner-ms",
+                    "200",
+                    s.tuner_ms_text,
+                    ui.FieldSpec { w: .Fixed { pt: 74.0 }, h: .Fixed { pt: 34.0 }, style: ms_fld_st },
+                ) { move text => Msg.SetTunerMsText { text: move text } }
+                action_btn(mut v, "btn-tuner-set", "Set", false, !can_tune, 34.0, c, Msg.ApplyTunerMsText)
+                action_btn(mut v, "tuner-p5", "+5", false, !can_tune, 34.0, c, Msg.AdjustTermMs { delta: 5 })
+                action_btn(mut v, "tuner-p25", "+25", false, !can_tune, 34.0, c, Msg.AdjustTermMs { delta: 25 })
+                v.spacer("tuner-dir-sp", .Fill, .Fixed { pt: 1.0 })
+                ghost_btn(mut v, "btn-tuner-reset", "Reset 200", true, 34.0, c, Msg.SetTermMsExact { ms: 200u16 })
+            }
+        }
+
+        // 4. Calibration Studio (Guided Auto-Tune v2 vs Interactive Staircase Feel Test)
+        let eligible_count = thocky_core.eligible_bulk_key_indices(
+            s.workspace,
+            s.connection,
+            rt,
+            s.tuner.initial_term_ms,
+        ).len()
+
+        v.col("tuner-cal-card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+            // Mode Switcher tabs
+            v.row("tuner-mode-tabs", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                let g_act = s.tuner.mode == .Guided
+                let s_act = s.tuner.mode == .Staircase
+                let g_st = pill_btn_style(
+                    mut v,
+                    if g_act { c.accent_dim } else { c.surface },
+                    c.keycap_hover,
+                    if g_act { c.accent } else { c.border },
+                    c.accent,
+                    if g_act { c.accent } else { c.muted },
+                    12.5,
+                    if g_act { ui.FACE_BOLD } else { ui.FACE_SEMIBOLD },
+                    8.0,
+                )
+                let sc_st = pill_btn_style(
+                    mut v,
+                    if s_act { c.accent_dim } else { c.surface },
+                    c.keycap_hover,
+                    if s_act { c.accent } else { c.border },
+                    c.accent,
+                    if s_act { c.accent } else { c.muted },
+                    12.5,
+                    if s_act { ui.FACE_BOLD } else { ui.FACE_SEMIBOLD },
+                    8.0,
+                )
+                v.button_box("tuner-tab-guided", "✦ Auto-Tune (Tap 5×)", .Fill, .Fixed { pt: 36.0 }, g_st, Msg.SetTunerMode { mode: .Guided })
+                v.button_box("tuner-tab-stair", "◈ Feel Test (Too fast / Too slow)", .Fill, .Fixed { pt: 36.0 }, sc_st, Msg.SetTunerMode { mode: .Staircase })
+            }
+
+            if s.tuner.mode == .Guided {
+                let tap_n = s.tuner.physical_tap_count()
+                let hold_n = s.tuner.physical_hold_count()
+                let prompt = match s.tuner.guided_phase {
+                    .CapturingTaps => "Step 1/2: Tap your physical switch naturally 5 times ($tap_n/${thocky_core.TUNER_GUIDED_TAP_GOAL}) — listening now!"
+                    .CapturingHolds => "Step 2/2 (optional): Hold your switch 5 times ($hold_n/${thocky_core.TUNER_GUIDED_HOLD_GOAL}) to verify headroom — or apply right away."
+                    .Ready => "✓ Calibration complete ($tap_n taps · $hold_n holds). Apply your personalized speed below!"
+                    .Idle => "Tap your physical switch 5 times to calibrate your natural tap speed."
+                }
+                v.row("tuner-guided-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    let pr_st = txt_style(mut v, 12.0, ui.FACE_MEDIUM, c.text)
+                    v.text("tuner-guided-prompt", prompt, pr_st)
+                    v.spacer("tuner-gh-sp", .Fill, .Fixed { pt: 1.0 })
+                    ghost_btn(mut v, "btn-tuner-restart", "Restart", false, 30.0, c, Msg.StartTunerGuided)
+                }
+
+                // Crisp 5-dot tactile progress rows
+                v.row("tuner-dots-row", ui.Box { w: .Fill, h: .Hug, gap: 18.0, align: .Center }) { mut v =>
+                    v.row("tuner-dots-tap", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        let dl_st = txt_style(mut v, 11.5, ui.FACE_SEMIBOLD, c.accent)
+                        v.text("td-tap-l", "Taps", dl_st)
+                        draw_progress_dots(mut v, "dots-tap", tap_n, thocky_core.TUNER_GUIDED_TAP_GOAL, c.accent, c)
+                    }
+                    v.row("tuner-dots-hold", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        let dl_st = txt_style(mut v, 11.5, ui.FACE_SEMIBOLD, c.emerald)
+                        v.text("td-hold-l", "Holds", dl_st)
+                        draw_progress_dots(mut v, "dots-hold", hold_n, thocky_core.TUNER_GUIDED_HOLD_GOAL, c.emerald, c)
+                    }
+                }
+
+                if s.tuner.recommendation() is .Some(rec) {
+                    let rec_ms = rec.recommended_ms
+                    let rec_feel = thocky_core.describe_timing_feel(rec_ms)
+                    let rec_col = if rec.overlap_warning { c.amber } else { c.emerald }
+                    let rec_st = v.style(ui.Style {
+                        bg: .Some(rec_col.with_alpha(0.11))
+                        border: .Some(rec_col.with_alpha(0.45))
+                        border_w: 1.0
+                        radius: 9.0
+                        pad: ui.Insets.xy(12.0, 10.0)
+                    })
+                    let spread_txt = "Taps: ${rec.fastest_tap_ms}–${rec.slowest_tap_ms} ms (±${rec.tap_spread_ms / 2u16} ms spread)"
+                    let hold_txt = match rec.shortest_hold_ms {
+                        .Some(mh) => match rec.headroom_ms {
+                            .Some(hr) => " · Shortest hold: ${mh} ms (+${hr} ms gap)"
+                            .None => " · Shortest hold: ${mh} ms"
+                        }
+                        .None => " · +30 ms safety buffer above slowest tap"
+                    }
+                    v.col("tuner-rec-box", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: rec_st }) { mut v =>
+                        v.row("tuner-rec-top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            v.col("tuner-rec-info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                v.row("tuner-rec-h", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                    let rt_st = txt_style(mut v, 14.0, ui.FACE_BOLD, c.text)
+                                    v.text("tuner-rec-ms", "Recommended: ${rec_ms} ms (${rec_feel.label})", rt_st)
+                                    let cf_st = txt_style(mut v, 11.0, ui.FACE_MONO, rec_col)
+                                    v.text("tuner-rec-cf", rec.confidence_label(), cf_st)
+                                }
+                                let dt_st = txt_style(mut v, 11.0, ui.FACE_REGULAR, c.muted)
+                                v.text("tuner-rec-detail", "$spread_txt$hold_txt", dt_st)
+                            }
+                            action_btn(
+                                mut v,
+                                "btn-tuner-apply-rec",
+                                "Apply ${rec_ms} ms",
+                                true,
+                                !can_tune,
+                                36.0,
+                                c,
+                                Msg.SetTermMsExact { ms: rec_ms },
+                            )
+                        }
+                        if rec.overlap_warning {
+                            let ow_st = txt_style(mut v, 11.0, ui.FACE_SEMIBOLD, c.amber)
+                            v.text("tuner-overlap", "⚠ Overlap warning: slowest tap (${rec.slowest_tap_ms} ms) is close to shortest hold. Try holding slightly longer.", ow_st)
+                        }
+                        if eligible_count > 1 {
+                            v.row("tuner-bulk-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                let bk_st = txt_style(mut v, 11.0, ui.FACE_REGULAR, c.muted)
+                                v.text("tuner-bk-txt", "Preserves custom-tuned keys on this layer.", bk_st)
+                                v.spacer("tuner-bk-sp", .Fill, .Fixed { pt: 1.0 })
+                                action_btn(
+                                    mut v,
+                                    "btn-tuner-bulk",
+                                    "Apply to $eligible_count keys",
+                                    false,
+                                    !can_tune,
+                                    30.0,
+                                    c,
+                                    Msg.ApplyTunerToEligibleKeys { ms: rec_ms },
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Interactive Staircase Feel Test
+                let cand = s.tuner.staircase.candidate_ms
+                let step = s.tuner.staircase.step_ms
+                let trials = s.tuner.staircase.trials
+                let status_txt = if s.tuner.staircase.settled {
+                    "✓ Dialed in at ${cand} ms after $trials trial(s)!"
+                } else {
+                    "Testing ${cand} ms (step ±${step} ms): try tapping & holding your switch, then tell Thocky how it felt:"
+                }
+                let st_st = txt_style(mut v, 12.0, ui.FACE_MEDIUM, if s.tuner.staircase.settled { c.emerald } else { c.text })
+                v.text("tuner-stair-status", status_txt, st_st)
+
+                v.row("tuner-stair-btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    action_btn(mut v, "btn-stair-fast", "Too fast (false holds)", false, !can_tune, 38.0, c, Msg.TunerStaircaseTooFast)
+                    action_btn(mut v, "btn-stair-right", "✓ Feels right (${cand} ms)", true, !can_tune, 38.0, c, Msg.TunerStaircaseFeelsRight)
+                    action_btn(mut v, "btn-stair-slow", "Too slow (sluggish)", false, !can_tune, 38.0, c, Msg.TunerStaircaseTooSlow)
+                }
+
+                if eligible_count > 1 && s.tuner.staircase.settled {
+                    v.row("tuner-stair-bulk", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        let bk_st = txt_style(mut v, 11.0, ui.FACE_REGULAR, c.muted)
+                        v.text("tuner-sb-txt", "Apply this feel across default keys on this layer.", bk_st)
+                        v.spacer("tuner-sb-sp", .Fill, .Fixed { pt: 1.0 })
+                        action_btn(
+                            mut v,
+                            "btn-tuner-stair-bulk",
+                            "Apply to $eligible_count keys",
+                            false,
+                            !can_tune,
+                            30.0,
+                            c,
+                            Msg.ApplyTunerToEligibleKeys { ms: cand },
+                        )
+                    }
+                }
+            }
+        }
+
+        // Footer
+        v.row("tuner-footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            let tip_st = txt_style(mut v, 11.0, ui.FACE_REGULAR, c.muted)
+            v.text("tuner-tip", "Tip: Ctrl+Z undoes any timing change.", tip_st)
+            v.spacer("tuner-ft-sp", .Fill, .Fixed { pt: 1.0 })
+            action_btn(mut v, "btn-tuner-done", "Done", true, false, 38.0, c, Msg.CloseTuner)
+        }
     }
 }
 

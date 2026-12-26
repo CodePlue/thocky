@@ -1,7 +1,7 @@
 namespace thocky_core
 
 pub const APP_NAME: str = "Thocky"
-pub const APP_VERSION: str = "0.4.0"
+pub const APP_VERSION: str = "0.4.1"
 pub const APP_ID: str = "io.github.codeplue.Thocky"
 pub const GITHUB_REPO: str = "CodePlue/thocky"
 pub const GITHUB_URL: str = "https://github.com/CodePlue/thocky"

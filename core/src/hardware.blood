@@ -275,6 +275,7 @@ pub enum HwCommand {
     RestoreBoardBackup { pub backup: BoardBackup, pub layout_id: str }
     SetPhysicalLayout { pub layout: Option<PhysicalLayout> }
     SetMatrixPollLayout { pub layout_id: str }
+    SetTunerActive { pub active: bool, pub suppress_gestures: bool }
     SyncHostGestures { pub bindings: Vec<HostGestureBinding>, pub macros: Vec<ViaMacroSlot> }
     TestAction { pub action: GestureAction, pub macros: Vec<ViaMacroSlot> }
     ProbeSystemHealth
@@ -570,6 +571,8 @@ pub struct HardwareController {
     pub active_via: Option<ViaClient>
     pub poll_layout_id: str
     pub custom_layout: Option<PhysicalLayout>
+    pub tuner_active: bool
+    pub suppress_host_gestures: bool
     pub last_matrix_sig: str
     pub last_tick_ms: u64
     pub manual_disconnect: bool
@@ -598,6 +601,8 @@ pub fn HardwareController.new(
         active_via: .None
         poll_layout_id: "adafruit-macropad-3x4"
         custom_layout: .None
+        tuner_active: false
+        suppress_host_gestures: false
         last_matrix_sig: ""
         last_tick_ms: 0
         manual_disconnect: false
@@ -645,7 +650,7 @@ pub fn HardwareController.is_via_connected(ctrl: HardwareController) -> bool {
 
 pub fn HardwareController.poll_wait_ms(ctrl: HardwareController) -> u64 {
     if ctrl.active_via.is_some() {
-        if ctrl.gestures.is_active() {
+        if ctrl.tuner_active || ctrl.gestures.is_active() {
             ctrl.config.matrix_poll_gesture_ms
         } else {
             ctrl.config.matrix_poll_idle_ms
@@ -676,6 +681,9 @@ priv fn HardwareController.dispatch_gestures(
     mut events: Vec<HardwareEvent>,
 ) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, PlatformNative } {
     ctrl.release_mods(rel_mods)
+    if ctrl.suppress_host_gestures {
+        return
+    }
     for trig in move triggered {
         let is_hold_first = (trig.kind == GestureKind.Hold || trig.kind == GestureKind.TapHold) && !trig.is_repeat
         let lbl = trig.action.label.clone()
@@ -1262,6 +1270,13 @@ pub fn HardwareController.handle_command(
         .SetMatrixPollLayout { layout_id } => {
             ctrl.poll_layout_id = move layout_id
             ctrl.last_matrix_sig = ""
+        }
+        .SetTunerActive { active, suppress_gestures } => {
+            ctrl.tuner_active = active
+            ctrl.suppress_host_gestures = active && suppress_gestures
+            if ctrl.suppress_host_gestures {
+                ctrl.executor.release_all_held()
+            }
         }
         .SyncHostGestures { bindings, macros } => {
             let released = ctrl.gestures.set_bindings(move bindings, move macros)

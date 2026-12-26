@@ -127,6 +127,20 @@ pub enum Msg {
     RedoBinding
     AdjustTermMs { pub delta: i32 }
     MatchLastPress
+    OpenTuner
+    CloseTuner
+    SetTunerMode { pub mode: thocky_core.TunerMode }
+    StartTunerGuided
+    ClearTunerSamples
+    SetTermMsExact { pub ms: u16 }
+    SetTunerMsText { pub text: str }
+    ApplyTunerMsText
+    TunerSimPress { pub duration_ms: u16 }
+    TunerStaircaseTooFast
+    TunerStaircaseTooSlow
+    TunerStaircaseFeelsRight
+    ApplyTunerToEligibleKeys { pub ms: u16 }
+    EnableTunerAppMode
     OpenPacks
     ClosePacks
     ApplyStarterPack { pub pack_id: str }
@@ -205,6 +219,8 @@ pub struct AppState {
     pub devices_modal_open: bool
     pub packs_modal_open: bool
     pub open_popup: Option<PopupId>
+    pub tuner: thocky_core.TunerState
+    pub tuner_ms_text: str
 
     // Window dimensions for responsive compact/desktop layout
     pub window_w: f32
@@ -348,6 +364,8 @@ pub fn AppState.from_workspace(
         devices_modal_open: false
         packs_modal_open: false
         open_popup: .None
+        tuner: thocky_core.TunerState.new()
+        tuner_ms_text: "200"
         window_w: 1120.0
         window_h: 660.0
         active_gesture: .Tap
@@ -836,13 +854,101 @@ pub fn AppState.set_layout(mut s: AppState, layout_id: str) {
     s.sync_host_gestures()
 }
 
+pub fn AppState.timing_runtime(s: AppState) -> thocky_core.TimingRuntime {
+    let entry = s.workspace.selected_entry_cloned()
+    thocky_core.classify_timing_runtime(s.connection, s.workspace.selected_target, entry)
+}
+
+pub fn AppState.open_tuner(mut s: AppState) {
+    let entry = s.workspace.selected_entry_cloned()
+    s.tuner.open_for(entry)
+    s.tuner_ms_text = "${entry.term_ms.as_u16()}"
+    s.packs_modal_open = false
+    s.devices_modal_open = false
+    s.settings_open = false
+    s.open_popup = .None
+    let rt = s.timing_runtime()
+    if s.connection.is_via_or_vial() {
+        s.tuner.observed_interval_ms = .Some(s.config.matrix_poll_gesture_ms.to_u16())
+    } else {
+        s.tuner.observed_interval_ms = .None
+    }
+    s.queue_hw(thocky_core.HwCommand.SetTunerActive {
+        active: true
+        suppress_gestures: rt.suppresses_actions_while_tuning()
+    })
+}
+
+pub fn AppState.close_tuner(mut s: AppState) {
+    if !s.tuner.open {
+        return
+    }
+    s.tuner.close()
+    s.queue_hw(thocky_core.HwCommand.SetTunerActive {
+        active: false
+        suppress_gestures: false
+    })
+}
+
+pub fn AppState.set_term_ms_exact(mut s: AppState, ms: u16) {
+    let cur = s.workspace.selected_entry_cloned()
+    let rt = s.timing_runtime()
+    if !rt.can_tune() {
+        return
+    }
+    let before = cur.clone()
+    let clamped = thocky_core.TappingTermMs.clamped(ms)
+    cur.term_ms = clamped
+    s.tuner_ms_text = "${clamped.as_u16()}"
+    s.tuner.staircase.candidate_ms = thocky_core.snap_to_5ms(clamped.as_u16())
+    s.workspace.set_selected_entry(move cur)
+    s.remember_binding(move before)
+    s.push_selected_target_to_hw()
+}
+
+pub fn AppState.apply_term_to_eligible_keys(mut s: AppState, ms: u16) -> u64 {
+    let rt = s.timing_runtime()
+    if !rt.can_tune() {
+        return 0
+    }
+    let clamped = thocky_core.TappingTermMs.clamped(ms)
+    let indices = thocky_core.eligible_bulk_key_indices(
+        s.workspace,
+        s.connection,
+        rt,
+        s.tuner.initial_term_ms,
+    )
+    let layer_idx = s.workspace.clamped_layer_idx()
+    let orig_target = s.workspace.selected_target
+    let updated: u64 = 0
+    for idx in indices {
+        let target = thocky_core.SelectedTarget.Key { index: idx }
+        if layer_idx < s.workspace.layers.len() && idx < s.workspace.layers[layer_idx].keys.len() {
+            let entry = s.workspace.layers[layer_idx].keys[idx].clone()
+            entry.term_ms = clamped
+            s.workspace.set_entry_at(layer_idx, target, move entry)
+            s.workspace.selected_target = target
+            s.push_selected_target_to_hw()
+            updated += 1
+        }
+    }
+    s.workspace.selected_target = orig_target
+    s.tuner_ms_text = "${clamped.as_u16()}"
+    s.sync_host_gestures()
+    updated
+}
+
 pub fn AppState.adjust_term_ms(mut s: AppState, delta: i32) {
     let cur = s.workspace.selected_entry_cloned()
     if s.connection.basic_via_only() && cur.app_mode.is_none() {
         return
     }
+    let before = cur.clone()
     cur.term_ms = cur.term_ms.adjust(delta)
+    s.tuner_ms_text = "${cur.term_ms.as_u16()}"
+    s.tuner.staircase.candidate_ms = thocky_core.snap_to_5ms(cur.term_ms.as_u16())
     s.workspace.set_selected_entry(move cur)
+    s.remember_binding(move before)
     s.push_selected_target_to_hw()
 }
 
@@ -951,6 +1057,9 @@ pub fn AppState.undo_last_binding(mut s: AppState) {
         let before = edit.before.clone()
         s.redo_stack.push(move edit)
         s.workspace.set_selected_entry(move before)
+        let restored_ms = s.workspace.selected_entry_cloned().term_ms.as_u16()
+        s.tuner_ms_text = "$restored_ms"
+        s.tuner.staircase = thocky_core.StaircaseState.new(restored_ms)
         s.show_extra_gestures = s.workspace.selected_entry_cloned().has_extra_gestures()
         let g = s.active_gesture
         s.select_gesture(g)
@@ -976,6 +1085,9 @@ pub fn AppState.redo_last_binding(mut s: AppState) {
         let after = edit.after.clone()
         s.undo_stack.push(move edit)
         s.workspace.set_selected_entry(move after)
+        let restored_ms = s.workspace.selected_entry_cloned().term_ms.as_u16()
+        s.tuner_ms_text = "$restored_ms"
+        s.tuner.staircase = thocky_core.StaircaseState.new(restored_ms)
         s.show_extra_gestures = s.workspace.selected_entry_cloned().has_extra_gestures()
         let g = s.active_gesture
         s.select_gesture(g)
@@ -1498,6 +1610,7 @@ pub fn AppState.apply_hardware_event_at(
             let max_keys = layout.rows * layout.cols
             let enc_mat = layout.encoder_press_matrix
 
+            let was_any_pressed = !s.pressed_keys.is_empty() || s.encoder_pressed
             let was_sel_pressed = match s.workspace.selected_target {
                 .Key { index } => s.pressed_keys.contains(index)
                 .EncoderPress => s.encoder_pressed
@@ -1526,27 +1639,40 @@ pub fn AppState.apply_hardware_event_at(
                 }
             }
 
+            let is_any_pressed = !s.pressed_keys.is_empty() || s.encoder_pressed
             let is_sel_pressed = match s.workspace.selected_target {
                 .Key { index } => s.pressed_keys.contains(index)
                 .EncoderPress => s.encoder_pressed
                 _ => false
             }
+            // When Timing Studio is open, measure any physical switch press smoothly without jumping targets.
+            let was_tracked = if s.tuner.open { was_any_pressed } else { was_sel_pressed }
+            let is_tracked = if s.tuner.open { is_any_pressed } else { is_sel_pressed }
             if now_ms_val > 0 {
-                if !was_sel_pressed && is_sel_pressed {
+                if !was_tracked && is_tracked {
                     s.press_started_ms = .Some(now_ms_val)
-                } else if was_sel_pressed && !is_sel_pressed {
+                    if s.tuner.open {
+                        s.tuner.active_press_ms = .Some(0u16)
+                    }
+                } else if was_tracked && !is_tracked {
                     if s.press_started_ms is .Some(t0) {
                         if now_ms_val >= t0 {
-                            s.last_hold_ms = .Some(now_ms_val - t0)
+                            let dur = now_ms_val - t0
+                            s.last_hold_ms = .Some(dur)
+                            if s.tuner.open {
+                                let d16 = if dur > 1000 { 1000u16 } else { dur.to_u16() }
+                                s.tuner.record_physical_press(d16)
+                            }
                         }
                     }
                     s.press_started_ms = .None
+                    s.tuner.active_press_ms = .None
                 }
             }
 
             if latest_target is .Some(target) {
                 s.flash_rx("Pressed: $latest_label", mut cmds)
-                if s.pending_binding.is_none() && !s.recording_key && !s.recording_macro && s.swap_source.is_none() {
+                if !s.tuner.open && s.pending_binding.is_none() && !s.recording_key && !s.recording_macro && s.swap_source.is_none() {
                     if s.awaiting_button_detect
                         || (s.workspace.single_button_mode && s.workspace.pinned_target.is_none())
                     {
@@ -2004,6 +2130,8 @@ pub fn AppState.handle_captured_key(mut s: AppState, key: ui.KeyIn, mods: ui.Mod
             s.swap_source = .None
         } else if s.pending_binding.is_some() {
             s.pending_binding = .None
+        } else if s.tuner.open {
+            s.close_tuner()
         } else if s.devices_modal_open {
             s.devices_modal_open = false
         } else if s.settings_open {
@@ -2019,7 +2147,7 @@ pub fn AppState.handle_captured_key(mut s: AppState, key: ui.KeyIn, mods: ui.Mod
     }
 
     // In-app keyboard shortcuts (when no modal/text rename is active)
-    if s.pending_binding.is_none() && !s.devices_modal_open && !s.settings_open && !s.renaming_key && !s.renaming_layer {
+    if s.pending_binding.is_none() && !s.tuner.open && !s.devices_modal_open && !s.settings_open && !s.renaming_key && !s.renaming_layer {
         if key is .Char { ch } {
             if (mods.ctrl || mods.cmd) && !mods.opt {
                 if (ch == 'z' || ch == 'Z') && !mods.shift {
@@ -2147,10 +2275,19 @@ pub fn AppState.pump_hardware(
     now_ms_val: u64,
     mut cmds: ui.Cmds<Msg>,
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, thocky_core.PlatformNative } {
-    // Update live press elapsed time for the real-time Hold Rhythm Bar
+    // Update live press elapsed time for the real-time Hold Rhythm Bar & Timing Oscilloscope
     s.press_elapsed_ms = match s.press_started_ms {
         .Some(t0) if now_ms_val >= t0 => now_ms_val - t0
         _ => 0
+    }
+    if s.tuner.open {
+        s.tuner.active_press_ms = match s.press_started_ms {
+            .Some(t0) if now_ms_val >= t0 => {
+                let d = now_ms_val - t0
+                .Some(if d > 1000 { 1000u16 } else { d.to_u16() })
+            }
+            _ => .None
+        }
     }
     // Auto-recheck permissions on Linux when /dev/uinput or hidraw is locked so banner auto-dismisses with 0 clicks
     let has_locked = for d in s.last_scan.via_hid_devices {
@@ -2421,16 +2558,96 @@ pub fn update_ui(
         }
         .MatchLastPress => {
             if s.last_hold_ms is .Some(ms) {
-                let target_ms = ((ms + 40 + 12) / 25) * 25
-                let clamped = thocky_core.TappingTermMs.clamped(target_ms.to_u16())
-                let cur = s.workspace.selected_entry_cloned()
-                cur.term_ms = clamped
-                s.workspace.set_selected_entry(move cur)
-                s.push_selected_target_to_hw()
-                s.push_toast_timed("✓ Calibrated tap speed to ${clamped.as_u16()} ms", .Success, mut cmds)
+                let target_ms = thocky_core.snap_to_5ms((ms + 30).to_u16())
+                s.set_term_ms_exact(target_ms)
+                s.push_toast_timed("✓ Calibrated tap speed to ${target_ms} ms", .Success, mut cmds)
                 return true
             }
             false
+        }
+        .OpenTuner => {
+            s.open_tuner()
+            false
+        }
+        .CloseTuner => {
+            s.close_tuner()
+            false
+        }
+        .SetTunerMode { mode } => {
+            s.tuner.switch_mode(mode)
+            false
+        }
+        .StartTunerGuided => {
+            s.tuner.start_guided()
+            false
+        }
+        .ClearTunerSamples => {
+            s.tuner.clear_samples()
+            false
+        }
+        .SetTermMsExact { ms } => {
+            s.set_term_ms_exact(ms)
+            true
+        }
+        .SetTunerMsText { text } => {
+            s.tuner_ms_text = move text
+            false
+        }
+        .ApplyTunerMsText => {
+            let trimmed = s.tuner_ms_text.trim()
+            let parsed_opt = try {
+                Option<u16>.Some(std.num.parse_u64(trimmed)?.to_u16())
+            } catch {
+                _ => Option<u16>.None
+            }
+            if parsed_opt is .Some(v) {
+                s.set_term_ms_exact(v)
+                return true
+            }
+            false
+        }
+        .TunerSimPress { duration_ms } => {
+            s.tuner.record_simulated_press(duration_ms)
+            false
+        }
+        .TunerStaircaseTooFast => {
+            let next = s.tuner.staircase.too_fast()
+            s.set_term_ms_exact(next)
+            true
+        }
+        .TunerStaircaseTooSlow => {
+            let next = s.tuner.staircase.too_slow()
+            s.set_term_ms_exact(next)
+            true
+        }
+        .TunerStaircaseFeelsRight => {
+            let cand = s.tuner.staircase.candidate_ms
+            s.tuner.staircase.mark_settled()
+            s.set_term_ms_exact(cand)
+            s.push_toast_timed("✓ Dialed in timing at ${cand} ms", .Success, mut cmds)
+            true
+        }
+        .ApplyTunerToEligibleKeys { ms } => {
+            let n = s.apply_term_to_eligible_keys(ms)
+            if n > 0 {
+                s.push_toast_timed("✓ Applied ${ms} ms to $n key(s) on this layer", .Success, mut cmds)
+                return true
+            }
+            false
+        }
+        .EnableTunerAppMode => {
+            let cur = s.workspace.selected_entry_cloned()
+            let before = cur.clone()
+            cur.app_mode = .Some(.AppOnly)
+            s.workspace.set_selected_entry(move cur)
+            s.remember_binding(move before)
+            s.push_selected_target_to_hw()
+            s.queue_hw(thocky_core.HwCommand.SetTunerActive {
+                active: true
+                suppress_gestures: true
+            })
+            s.push_toast_timed("✓ Enabled Thocky App Mode — custom per-key timing unlocked!", .Success, mut cmds)
+            true
         }
         .OpenPacks => {
             s.packs_modal_open = true
