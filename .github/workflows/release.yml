@@ -91,14 +91,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux desktop dev dependencies
+      - name: Install Linux desktop dev dependencies & Clang 18+
         shell: bash
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libwayland-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev \
             libfreetype-dev libharfbuzz-dev libfontconfig1-dev libdbus-1-dev \
-            clang lld
+            ca-certificates curl gnupg lsb-release
+          if ! command -v clang-18 >/dev/null 2>&1 && ! command -v clang-17 >/dev/null 2>&1 && ! command -v clang-16 >/dev/null 2>&1; then
+            curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+            echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-18 main" \
+              | sudo tee /etc/apt/sources.list.d/llvm-18.list >/dev/null
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang-18 lld-18
+          fi
+          CLANG_BIN="$(command -v clang-18 || command -v clang-17 || command -v clang-16)"
+          echo "Using BLOOD_CC=$CLANG_BIN ($($CLANG_BIN --version | head -n1))"
+          echo "BLOOD_CC=$CLANG_BIN" >> "$GITHUB_ENV"
+          if command -v ld.lld-18 >/dev/null 2>&1; then
+            sudo ln -sf "$(command -v ld.lld-18)" /usr/local/bin/ld.lld
+            sudo ln -sf "$(command -v lld-18)" /usr/local/bin/lld
+          fi
 
       - name: Install Blood toolchain
         shell: bash
