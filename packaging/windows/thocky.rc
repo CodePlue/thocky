@@ -1,0 +1,32 @@
+#include <winver.h>
+
+1 ICON "../../assets/icons/thocky.ico"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 0,3,0,0
+ PRODUCTVERSION 0,3,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName",      "Thocky Contributors"
+            VALUE "FileDescription",  "Thocky - Modern, ergonomic native VIA & Vial studio"
+            VALUE "FileVersion",      "0.3.0.0"
+            VALUE "InternalName",     "thocky"
+            VALUE "LegalCopyright",   "MIT License"
+            VALUE "OriginalFilename", "thocky.exe"
+            VALUE "ProductName",      "Thocky"
+            VALUE "ProductVersion",   "0.3.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

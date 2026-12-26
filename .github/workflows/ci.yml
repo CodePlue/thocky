@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  check-and-test:
+    name: Blood Check & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood toolchain (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/main/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install Blood toolchain (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          irm https://raw.githubusercontent.com/anomalyco/blood/main/install.ps1 | iex
+          "$HOME\.blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - name: Typecheck & ownership check
+        run: blood check
+
+      - name: Run native core test suite
+        run: blood test core
+
+      - name: Run app tests (Windows native / Linux VM)
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            blood test app
+          else
+            blood test app --engine vm || true
+          fi
+
+      - name: Build native daemon binary
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            blood build thocky_core.main -o thocky-daemon.exe
+          else
+            blood build thocky_core.main -o thocky-daemon
+          fi

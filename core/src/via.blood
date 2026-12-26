@@ -1,0 +1,1023 @@
+namespace thocky_core
+
+/// Validated native HID device path:
+/// - Linux: `/dev/hidraw*`
+/// - Windows: `\\?\hid#...` or `\\.\hid#...`
+@derive(Eq)
+pub struct HidrawPath {
+    pub path: str
+}
+
+pub fn HidrawPath.try_new(path: str) -> HidrawPath fails { ViaError } {
+    let lower = std.text.lower(path)
+    if path.starts_with("/dev/hidraw")
+        || lower.starts_with("\\\\?\\hid")
+        || lower.starts_with("\\\\.\\hid")
+    {
+        HidrawPath { path: path.clone() }
+    } else {
+        fail ViaError.InvalidHidrawPath { path: path.clone() }
+    }
+}
+
+pub const VIA_RAW_EPSIZE: u64 = 32
+
+// Standard VIA Command IDs
+pub const CMD_GET_PROTOCOL_VERSION: u8 = 0x01u8
+pub const CMD_GET_KEYBOARD_VALUE: u8 = 0x02u8
+pub const CMD_DYNAMIC_KEYMAP_GET_KEYCODE: u8 = 0x04u8
+pub const CMD_DYNAMIC_KEYMAP_SET_KEYCODE: u8 = 0x05u8
+pub const CMD_DYNAMIC_KEYMAP_RESET: u8 = 0x06u8
+pub const CMD_MACRO_GET_COUNT: u8 = 0x0Cu8
+pub const CMD_MACRO_GET_BUFFER_SIZE: u8 = 0x0Du8
+pub const CMD_MACRO_GET_BUFFER: u8 = 0x0Eu8
+pub const CMD_MACRO_SET_BUFFER: u8 = 0x0Fu8
+pub const CMD_GET_LAYER_COUNT: u8 = 0x11u8
+pub const CMD_KEYMAP_GET_BUFFER: u8 = 0x12u8
+pub const CMD_GET_ENCODER: u8 = 0x14u8
+pub const CMD_SET_ENCODER: u8 = 0x15u8
+
+// Vial Prefix & Subcommands (0xFE)
+pub const CMD_VIAL_PREFIX: u8 = 0xFEu8
+pub const VIAL_GET_KEYBOARD_ID: u8 = 0x00u8
+pub const VIAL_DYNAMIC_ENTRY_OP: u8 = 0x0Du8
+pub const DYNAMIC_VIAL_GET_NUMBER_OF_ENTRIES: u8 = 0x00u8
+pub const DYNAMIC_VIAL_TAP_DANCE_GET: u8 = 0x01u8
+pub const DYNAMIC_VIAL_TAP_DANCE_SET: u8 = 0x02u8
+
+pub const KB_VALUE_SWITCH_MATRIX_STATE: u8 = 0x03u8
+
+priv fn known_vendor_name(vid: u16) -> Option<str> {
+    match vid {
+        0x239Au16 => .Some("Adafruit")
+        0x2886u16 => .Some("Seeed Studio")
+        0x2E8Au16 => .Some("Raspberry Pi / RP2040")
+        0xFEEDu16 => .Some("QMK Keyboard")
+        0x3434u16 => .Some("Keychron")
+        0xCB10u16 => .Some("RP2040 Custom")
+        _ => .None
+    }
+}
+
+pub struct ViaHidDevice {
+    pub path: str
+    pub name: str
+    pub vid: u16
+    pub pid: u16
+    pub vendor: str
+    pub is_via_raw_hid: bool
+    pub accessible: bool
+}
+
+pub fn ViaHidDevice.vid_pid_hex(d: ViaHidDevice) -> str {
+    "0x${hex_u16(d.vid)}:0x${hex_u16(d.pid)}"
+}
+
+@derive(Copy, Eq)
+pub struct VialTapDanceEntry {
+    pub on_tap: u16 = 0u16
+    pub on_hold: u16 = 0u16
+    pub on_double_tap: u16 = 0u16
+    pub on_tap_hold: u16 = 0u16
+    pub tapping_term_ms: u16 = 200u16
+}
+
+pub fn VialTapDanceEntry.default() -> VialTapDanceEntry {
+    VialTapDanceEntry {}
+}
+
+@derive(Eq)
+pub struct ViaProbeInfo {
+    pub path: str
+    pub product_name: str
+    pub vid: u16 = 0u16
+    pub pid: u16 = 0u16
+    pub protocol_version: u16
+    pub layer_count: u64
+    pub macro_count: u64
+    pub macro_buffer_size: u64
+    pub vial_protocol: Option<u32>
+    pub tap_dance_count: u8
+}
+
+pub fn ViaProbeInfo.is_vial(p: ViaProbeInfo) -> bool {
+    p.vial_protocol.is_some()
+}
+
+pub fn ViaProbeInfo.supports_ext_macros(p: ViaProbeInfo) -> bool {
+    match p.vial_protocol {
+        .Some(v) => v >= 5u32
+        .None => false
+    }
+}
+
+pub fn build_via_packet(command_id: u8, payload: [u8]) -> [u8; 32] fails { ViaError } {
+    if 1 + payload.len() > VIA_RAW_EPSIZE {
+        fail ViaError.PacketTooLarge {
+            max_bytes: VIA_RAW_EPSIZE
+            actual_bytes: 1 + payload.len()
+        }
+    }
+    let pkt: [u8; 32] = [0u8; 32]
+    pkt[0] = command_id
+    let i: u64 = 0
+    while i < payload.len() {
+        pkt[1 + i] = payload[i]
+        i += 1
+    }
+    pkt
+}
+
+/// Check whether a USB HID report descriptor advertises Usage Page `0xFF60` (VIA/Vial Raw HID).
+pub fn parse_hid_descriptor_has_via(report_desc: [u8]) -> bool {
+    if report_desc.len() < 3 {
+        return false
+    }
+    let i: u64 = 0
+    while i + 2 < report_desc.len() {
+        if report_desc[i] == 0x06u8 && report_desc[i + 1] == 0x60u8 && report_desc[i + 2] == 0xFFu8 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Decode big-endian 16-bit QMK keycodes from a flat VIA buffer into `[layer][row * cols + col]`.
+pub fn decode_keymap_buffer(data: [u8], rows: u64, cols: u64, layers: u64) -> Vec<Vec<u16>> {
+    let result: Vec<Vec<u16>> = []
+    let idx: u64 = 0
+    let l: u64 = 0
+    while l < layers {
+        let layer_codes: Vec<u16> = []
+        let k: u64 = 0
+        while k < rows * cols {
+            let kc = if idx + 1 < data.len() {
+                (data[idx].to_u16() << 8) | data[idx + 1].to_u16()
+            } else {
+                0u16
+            }
+            layer_codes.push(kc)
+            idx += 2
+            k += 1
+        }
+        result.push(move layer_codes)
+        l += 1
+    }
+    result
+}
+
+/// Parse tab-separated HID device records produced by `PlatformNative.hid_enumerate`:
+/// `<path>\t<vid_hex4>\t<pid_hex4>\t<is_via:0|1>\t<accessible:0|1>\t<product_name>`
+pub fn parse_hid_enumeration(raw: str) -> Vec<ViaHidDevice> {
+    let devices: Vec<ViaHidDevice> = []
+    for line in raw.lines() {
+        if line.trim().is_empty() {
+            continue
+        }
+        let parts = line.split("\t")
+        if parts.len() < 6 {
+            continue
+        }
+        let dev_path = parts[0].clone()
+        let vid_u64 = try { std.num.parse_u64_radix(parts[1], 16u8)? } catch {
+            std.Malformed { .. } => 0
+            std.Overflow { .. } => 0
+        }
+        let pid_u64 = try { std.num.parse_u64_radix(parts[2], 16u8)? } catch {
+            std.Malformed { .. } => 0
+            std.Overflow { .. } => 0
+        }
+        let vid = (vid_u64 & 0xFFFF).to_u16()
+        let pid = (pid_u64 & 0xFFFF).to_u16()
+        let is_via = parts[3] == "1"
+        let accessible = parts[4] == "1"
+        let name = parts[5].clone()
+        let vendor = known_vendor_name(vid) ?? "Unknown"
+        devices.push(ViaHidDevice {
+            path: move dev_path
+            name: move name
+            vid
+            pid
+            vendor: move vendor
+            is_via_raw_hid: is_via
+            accessible
+        })
+    }
+    devices
+}
+
+/// Enumerate native VIA/Vial-capable RP2040 HID devices (Linux `/dev/hidraw*` or Windows Win32 HID).
+pub fn list_via_hidraw_devices() -> Vec<ViaHidDevice> needs { PlatformNative } {
+    let buf: Vec<u8> = Vec.with_capacity(32_768)
+    let i: u64 = 0
+    while i < 32_768 {
+        buf.push(0u8)
+        i += 1
+    }
+    let n = PlatformNative.hid_enumerate(mut buf)
+    if n <= 0 {
+        return []
+    }
+    let len = n.to_u64()
+    let clamped = if len > buf.len() { buf.len() } else { len }
+    let raw = try {
+        std.text.from_utf8_slice(buf.view_of()[0..clamped])?
+    } catch {
+        std.Malformed { .. } => return []
+    }
+    parse_hid_enumeration(raw)
+}
+
+/// Native cross-platform VIA / Vial Raw HID transport with a persistent handle per session
+/// (Linux `/dev/hidraw*` fd or Windows overlapped HID `HANDLE`).
+pub struct HidrawTransport {
+    pub path: HidrawPath
+    pub timeout_ms: u64
+    pub handle: Option<i64>
+}
+
+pub fn HidrawTransport.with_timeout(move path: HidrawPath, timeout_ms: u64) -> HidrawTransport {
+    HidrawTransport { path: move path, timeout_ms, handle: .None }
+}
+
+pub fn HidrawTransport.close(mut t: HidrawTransport) needs { PlatformNative } {
+    if t.handle is .Some(h) {
+        PlatformNative.hid_close(h)
+        t.handle = .None
+    }
+}
+
+priv fn HidrawTransport.ensure_open(mut t: HidrawTransport) -> i64 needs { PlatformNative } fails { ViaError } {
+    if t.handle is .Some(existing) {
+        return existing
+    }
+    let path_str = t.path.path.clone()
+    let h = PlatformNative.hid_open(std.bytes.of_str(path_str))
+    if h <= 0 {
+        let code = PlatformNative.last_error()
+        fail ViaError.Io {
+            operation: "Via.open"
+            path: path_str
+            errno_code: code
+            message: errno_message(code)
+        }
+    }
+    t.handle = .Some(h)
+    h
+}
+
+pub fn HidrawTransport.transact(
+    mut t: HidrawTransport,
+    cmd: u8,
+    payload: [u8],
+) -> [u8; 32] needs { PlatformNative } fails { ViaError } {
+    if !std.os.linux() && !std.os.windows() {
+        fail ViaError.UnsupportedPlatform { operation: "Via.transact" }
+    }
+    let path_str = t.path.path.clone()
+    let packet = build_via_packet(cmd, payload)?
+    let handle = t.ensure_open()?
+
+    let resp: [u8; 32] = [0u8; 32]
+    let timeout_u32 = if t.timeout_ms > 60_000 { 60_000u32 } else { t.timeout_ms.to_u32() }
+    let rc = PlatformNative.hid_transact(handle, packet, mut resp, timeout_u32)
+    if rc >= 0 {
+        return resp
+    }
+    let err_code = PlatformNative.last_error()
+    if rc == -1 {
+        fail ViaError.Timeout {
+            operation: "Via.read"
+            path: path_str
+            cmd
+        }
+    }
+    if rc == -4 {
+        fail ViaError.UnsupportedPlatform { operation: "Via.transact" }
+    }
+    if rc == -2 {
+        t.close()
+    }
+    fail ViaError.Io {
+        operation: "Via.transact"
+        path: path_str
+        errno_code: err_code
+        message: errno_message(err_code)
+    }
+}
+
+/// Reusable in-memory VIA/Vial mock transport for deterministic unit & integration tests.
+pub struct MockVial {
+    pub protocol_version: u16
+    pub keymap: Vec<u16>
+    pub rows: u64
+    pub cols: u64
+    pub layers: u64
+    pub enc_cw: u16
+    pub enc_ccw: u16
+    pub matrix_rows: Vec<u8>
+    pub macro_buf: Vec<u8>
+    pub tap_dances: Vec<VialTapDanceEntry>
+    pub vial_enabled: bool
+    pub fail_next_transient: u8
+    pub fail_all_with_disconnect: bool
+}
+
+pub fn MockVial.new(layers: u64, rows: u64, cols: u64, vial_enabled: bool) -> MockVial {
+    let keymap: Vec<u16> = []
+    let i: u64 = 0
+    while i < layers * rows * cols {
+        keymap.push(0x0004u16)
+        i += 1
+    }
+    let matrix_rows: Vec<u8> = []
+    let r: u64 = 0
+    while r < rows {
+        matrix_rows.push(0u8)
+        r += 1
+    }
+    let macro_buf: Vec<u8> = []
+    let mb: u64 = 0
+    while mb < 64 {
+        macro_buf.push(0u8)
+        mb += 1
+    }
+    let tap_dances: Vec<VialTapDanceEntry> = []
+    let td: u64 = 0
+    while td < 8 {
+        tap_dances.push(VialTapDanceEntry.default())
+        td += 1
+    }
+    MockVial {
+        protocol_version: 0x000Cu16
+        keymap: move keymap
+        rows
+        cols
+        layers
+        enc_cw: 0x00A9u16
+        enc_ccw: 0x00AAu16
+        matrix_rows: move matrix_rows
+        macro_buf: move macro_buf
+        tap_dances: move tap_dances
+        vial_enabled
+        fail_next_transient: 0u8
+        fail_all_with_disconnect: false
+    }
+}
+
+pub fn MockVial.transact(mut m: MockVial, cmd: u8, payload: [u8]) -> [u8; 32] fails { ViaError } {
+    if m.fail_all_with_disconnect {
+        fail ViaError.Io {
+            operation: "MockVial.transact"
+            path: "/dev/hidraw0"
+            errno_code: std.os.ENOENT
+            message: "device unplugged"
+        }
+    }
+    if m.fail_next_transient > 0u8 {
+        m.fail_next_transient -= 1
+        fail ViaError.Timeout {
+            operation: "MockVial.transact"
+            path: "/dev/hidraw0"
+            cmd
+        }
+    }
+
+    let resp: [u8; 32] = [0u8; 32]
+    resp[0] = cmd
+    if cmd == CMD_GET_PROTOCOL_VERSION {
+        resp[1] = ((m.protocol_version >> 8) & 0xFFu16).to_u8()
+        resp[2] = (m.protocol_version & 0xFFu16).to_u8()
+    } else if cmd == CMD_GET_LAYER_COUNT {
+        resp[1] = m.layers.to_u8()
+    } else if cmd == CMD_MACRO_GET_COUNT {
+        resp[1] = 16u8
+    } else if cmd == CMD_MACRO_GET_BUFFER_SIZE {
+        let sz = m.macro_buf.len().to_u16()
+        resp[1] = ((sz >> 8) & 0xFFu16).to_u8()
+        resp[2] = (sz & 0xFFu16).to_u8()
+    } else if cmd == CMD_DYNAMIC_KEYMAP_GET_KEYCODE {
+        let l = payload[0].to_u64()
+        let r = payload[1].to_u64()
+        let c = payload[2].to_u64()
+        let kc = m.keymap[l * m.rows * m.cols + r * m.cols + c]
+        resp[1] = payload[0]
+        resp[2] = payload[1]
+        resp[3] = payload[2]
+        resp[4] = ((kc >> 8) & 0xFFu16).to_u8()
+        resp[5] = (kc & 0xFFu16).to_u8()
+    } else if cmd == CMD_DYNAMIC_KEYMAP_SET_KEYCODE {
+        let l = payload[0].to_u64()
+        let r = payload[1].to_u64()
+        let c = payload[2].to_u64()
+        let kc = (payload[3].to_u16() << 8) | payload[4].to_u16()
+        m.keymap[l * m.rows * m.cols + r * m.cols + c] = kc
+        let i: u64 = 0
+        while i < 5 {
+            resp[1 + i] = payload[i]
+            i += 1
+        }
+    } else if cmd == CMD_KEYMAP_GET_BUFFER {
+        let off = ((payload[0].to_u16() << 8) | payload[1].to_u16()).to_u64()
+        let size = payload[2].to_u64()
+        let flat: Vec<u8> = []
+        for kc in m.keymap {
+            flat.push(((kc >> 8) & 0xFFu16).to_u8())
+            flat.push((kc & 0xFFu16).to_u8())
+        }
+        resp[1] = payload[0]
+        resp[2] = payload[1]
+        resp[3] = payload[2]
+        let i: u64 = 0
+        while i < size && off + i < flat.len() {
+            resp[4 + i] = flat[off + i]
+            i += 1
+        }
+    } else if cmd == CMD_GET_ENCODER {
+        let kc = if payload[2] != 0u8 { m.enc_cw } else { m.enc_ccw }
+        resp[1] = payload[0]
+        resp[2] = payload[1]
+        resp[3] = payload[2]
+        resp[4] = ((kc >> 8) & 0xFFu16).to_u8()
+        resp[5] = (kc & 0xFFu16).to_u8()
+    } else if cmd == CMD_SET_ENCODER {
+        let kc = (payload[3].to_u16() << 8) | payload[4].to_u16()
+        if payload[2] != 0u8 {
+            m.enc_cw = kc
+        } else {
+            m.enc_ccw = kc
+        }
+    } else if cmd == CMD_GET_KEYBOARD_VALUE && !payload.is_empty() && payload[0] == KB_VALUE_SWITCH_MATRIX_STATE {
+        resp[1] = KB_VALUE_SWITCH_MATRIX_STATE
+        let start: u64 = if m.protocol_version >= 0x000Cu16 {
+            resp[2] = if payload.len() > 1 { payload[1] } else { 0u8 }
+            3
+        } else {
+            2
+        }
+        let i: u64 = 0
+        while i < m.matrix_rows.len() && start + i < 32 {
+            resp[start + i] = m.matrix_rows[i]
+            i += 1
+        }
+    } else if cmd == CMD_MACRO_GET_BUFFER {
+        let off = ((payload[0].to_u16() << 8) | payload[1].to_u16()).to_u64()
+        let len = payload[2].to_u64()
+        let i: u64 = 0
+        while i < len && off + i < m.macro_buf.len() {
+            resp[4 + i] = m.macro_buf[off + i]
+            i += 1
+        }
+    } else if cmd == CMD_MACRO_SET_BUFFER {
+        let off = ((payload[0].to_u16() << 8) | payload[1].to_u16()).to_u64()
+        let len = payload[2].to_u64()
+        let i: u64 = 0
+        while i < len && off + i < m.macro_buf.len() {
+            m.macro_buf[off + i] = payload[3 + i]
+            i += 1
+        }
+    } else if cmd == CMD_VIAL_PREFIX {
+        if !m.vial_enabled {
+            resp[0] = 0xFFu8
+        } else if payload[0] == VIAL_GET_KEYBOARD_ID {
+            // Protocol 6 (LE u32) + non-zero 8-byte UID
+            resp[0] = 6u8
+            resp[1] = 0u8
+            resp[2] = 0u8
+            resp[3] = 0u8
+            resp[4] = 0x88u8
+            resp[5] = 0x77u8
+            resp[6] = 0x66u8
+            resp[7] = 0x55u8
+            resp[8] = 0x44u8
+            resp[9] = 0x33u8
+            resp[10] = 0x22u8
+            resp[11] = 0x11u8
+        } else if payload[0] == VIAL_DYNAMIC_ENTRY_OP {
+            if payload[1] == DYNAMIC_VIAL_GET_NUMBER_OF_ENTRIES {
+                resp[0] = m.tap_dances.len().to_u8()
+            } else if payload[1] == DYNAMIC_VIAL_TAP_DANCE_GET {
+                let td = m.tap_dances[payload[2].to_u64()]
+                resp[0] = 0u8
+                resp[1] = (td.on_tap & 0xFFu16).to_u8()
+                resp[2] = ((td.on_tap >> 8) & 0xFFu16).to_u8()
+                resp[3] = (td.on_hold & 0xFFu16).to_u8()
+                resp[4] = ((td.on_hold >> 8) & 0xFFu16).to_u8()
+                resp[5] = (td.on_double_tap & 0xFFu16).to_u8()
+                resp[6] = ((td.on_double_tap >> 8) & 0xFFu16).to_u8()
+                resp[7] = (td.on_tap_hold & 0xFFu16).to_u8()
+                resp[8] = ((td.on_tap_hold >> 8) & 0xFFu16).to_u8()
+                resp[9] = (td.tapping_term_ms & 0xFFu16).to_u8()
+                resp[10] = ((td.tapping_term_ms >> 8) & 0xFFu16).to_u8()
+            } else if payload[1] == DYNAMIC_VIAL_TAP_DANCE_SET {
+                let idx = payload[2].to_u64()
+                m.tap_dances[idx] = VialTapDanceEntry {
+                    on_tap: payload[3].to_u16() | (payload[4].to_u16() << 8)
+                    on_hold: payload[5].to_u16() | (payload[6].to_u16() << 8)
+                    on_double_tap: payload[7].to_u16() | (payload[8].to_u16() << 8)
+                    on_tap_hold: payload[9].to_u16() | (payload[10].to_u16() << 8)
+                    tapping_term_ms: payload[11].to_u16() | (payload[12].to_u16() << 8)
+                }
+                resp[0] = 0u8
+            } else {
+                resp[0] = 0xFFu8
+            }
+        } else {
+            resp[0] = 0xFFu8
+        }
+    } else {
+        resp[0] = 0xFFu8
+    }
+    resp
+}
+
+/// Concrete transport sum type supporting live native HID and deterministic mock tests.
+pub enum ViaTransport {
+    Hidraw { pub inner: HidrawTransport }
+    Mock { pub inner: MockVial }
+}
+
+pub fn ViaTransport.transact(
+    mut t: ViaTransport,
+    cmd: u8,
+    payload: [u8],
+) -> [u8; 32] needs { PlatformNative } fails { ViaError } {
+    let cur = std.mem.replace(mut t, ViaTransport.Hidraw {
+        inner: HidrawTransport { path: HidrawPath { path: "" }, timeout_ms: 0, handle: .None }
+    })
+    match move cur {
+        .Hidraw { inner } => {
+            let h = inner
+            let res = try {
+                Result<[u8; 32], ViaError>.Ok(h.transact(cmd, payload)?)
+            } catch {
+                err => Result<[u8; 32], ViaError>.Err(move err)
+            }
+            t = .Hidraw { inner: move h }
+            match move res {
+                .Ok(v) => v
+                .Err(e) => fail e
+            }
+        }
+        .Mock { inner } => {
+            let m = inner
+            let res = try {
+                Result<[u8; 32], ViaError>.Ok(m.transact(cmd, payload)?)
+            } catch {
+                err => Result<[u8; 32], ViaError>.Err(move err)
+            }
+            t = .Mock { inner: move m }
+            match move res {
+                .Ok(v) => v
+                .Err(e) => fail e
+            }
+        }
+    }
+}
+
+pub fn ViaTransport.close(mut t: ViaTransport) needs { PlatformNative } {
+    let cur = std.mem.replace(mut t, ViaTransport.Hidraw {
+        inner: HidrawTransport { path: HidrawPath { path: "" }, timeout_ms: 0, handle: .None }
+    })
+    match move cur {
+        .Hidraw { inner } => {
+            let h = inner
+            h.close()
+            t = .Hidraw { inner: move h }
+        }
+        other => {
+            t = move other
+        }
+    }
+}
+
+pub fn ViaClient.close(mut c: ViaClient) needs { PlatformNative } {
+    c.transport.close()
+}
+
+pub struct ViaClient {
+    pub transport: ViaTransport
+    pub protocol_version: u16
+    pub layer_count: u64
+    pub macro_count: u64
+    pub macro_buffer_size: u64
+    pub vial_protocol: Option<u32>
+    pub tap_dance_count: u8
+    pub read_retry: BackoffSchedule
+}
+
+pub fn ViaClient.new(move transport: ViaTransport) -> ViaClient {
+    ViaClient {
+        transport: move transport
+        protocol_version: 12u16
+        layer_count: 4
+        macro_count: 16
+        macro_buffer_size: 256
+        vial_protocol: .None
+        tap_dance_count: 0u8
+        read_retry: BackoffSchedule.spaced(15).up_to(2u32)
+    }
+}
+
+pub fn ViaClient.with_read_retry(move c: ViaClient, schedule: BackoffSchedule) -> ViaClient {
+    ViaClient { read_retry: schedule, ..move c }
+}
+
+priv fn ViaClient.transact_idempotent_read(
+    mut c: ViaClient,
+    cmd: u8,
+    payload: [u8],
+) -> [u8; 32] needs { PlatformNative, std.sys.Clock } fails { ViaError } {
+    let attempt: u32 = 0u32
+    while true {
+        let res = try {
+            Result<[u8; 32], ViaError>.Ok(c.transport.transact(cmd, payload)?)
+        } catch {
+            err => Result<[u8; 32], ViaError>.Err(move err)
+        }
+        match move res {
+            .Ok(val) => return val
+            .Err(err) => {
+                if !err.is_transient() {
+                    fail err
+                }
+                match c.read_retry.delay_for_ms(attempt) {
+                    .None => fail err
+                    .Some(delay_ms) => {
+                        attempt += 1
+                        if delay_ms > 0 {
+                            std.sys.Clock.sleep(std.time.millis(delay_ms.to_i64()))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fail ViaError.Verification { reason: "Retry loop exited unexpectedly" }
+}
+
+pub fn ViaClient.probe(
+    mut c: ViaClient,
+    path: str,
+    product_name: str,
+) -> ViaProbeInfo needs { PlatformNative, std.sys.Clock } fails { ViaError } {
+    let empty: [u8; 0] = []
+    let ver = c.transact_idempotent_read(CMD_GET_PROTOCOL_VERSION, empty)?
+    c.protocol_version = (ver[1].to_u16() << 8) | ver[2].to_u16()
+
+    c.layer_count = try {
+        let r = c.transact_idempotent_read(CMD_GET_LAYER_COUNT, empty)?
+        let n = r[1].to_u64()
+        if n < 1 { 1 } else if n > 16 { 16 } else { n }
+    } catch {
+        _ => 4
+    }
+
+    c.macro_count = try {
+        let r = c.transact_idempotent_read(CMD_MACRO_GET_COUNT, empty)?
+        let n = r[1].to_u64()
+        if n > 32 { 32 } else { n }
+    } catch {
+        _ => 16
+    }
+
+    c.macro_buffer_size = try {
+        let r = c.transact_idempotent_read(CMD_MACRO_GET_BUFFER_SIZE, empty)?
+        ((r[1].to_u16() << 8) | r[2].to_u16()).to_u64()
+    } catch {
+        _ => 256
+    }
+
+    c.vial_protocol = .None
+    c.tap_dance_count = 0u8
+    let vprobe: [u8; 1] = [VIAL_GET_KEYBOARD_ID]
+    let vresp_opt = try {
+        Option<[u8; 32]>.Some(c.transact_idempotent_read(CMD_VIAL_PREFIX, vprobe)?)
+    } catch {
+        _ => Option<[u8; 32]>.None
+    }
+    if vresp_opt is .Some(vresp) {
+        if vresp[0] != 0xFFu8 {
+            let vproto: u32 = vresp[0].to_u32()
+                | (vresp[1].to_u32() << 8)
+                | (vresp[2].to_u32() << 16)
+                | (vresp[3].to_u32() << 24)
+            let uid_nonzero = vresp[4] != 0u8 || vresp[5] != 0u8 || vresp[6] != 0u8 || vresp[7] != 0u8
+                || vresp[8] != 0u8 || vresp[9] != 0u8 || vresp[10] != 0u8 || vresp[11] != 0u8
+            if vproto <= 10u32 && uid_nonzero {
+                c.vial_protocol = .Some(vproto)
+                if vproto >= 4u32 {
+                    let td_req: [u8; 2] = [VIAL_DYNAMIC_ENTRY_OP, DYNAMIC_VIAL_GET_NUMBER_OF_ENTRIES]
+                    let td_opt = try {
+                        Option<[u8; 32]>.Some(c.transact_idempotent_read(CMD_VIAL_PREFIX, td_req)?)
+                    } catch {
+                        _ => Option<[u8; 32]>.None
+                    }
+                    if td_opt is .Some(dresp) {
+                        c.tap_dance_count = if dresp[0] > 32u8 { 32u8 } else { dresp[0] }
+                    }
+                }
+            }
+        }
+    }
+
+    ViaProbeInfo {
+        path: path.clone()
+        product_name: product_name.clone()
+        protocol_version: c.protocol_version
+        layer_count: c.layer_count
+        macro_count: c.macro_count
+        macro_buffer_size: c.macro_buffer_size
+        vial_protocol: c.vial_protocol
+        tap_dance_count: c.tap_dance_count
+    }
+}
+
+pub fn ViaClient.get_keycode(
+    mut c: ViaClient,
+    layer: u8,
+    row: u8,
+    col: u8,
+) -> u16 needs { PlatformNative, std.sys.Clock } fails { ViaError } {
+    let req: [u8; 3] = [layer, row, col]
+    let resp = c.transact_idempotent_read(CMD_DYNAMIC_KEYMAP_GET_KEYCODE, req)?
+    if resp[0] != CMD_DYNAMIC_KEYMAP_GET_KEYCODE || resp[1] != layer || resp[2] != row || resp[3] != col {
+        fail ViaError.Verification { reason: "Unexpected VIA key readback" }
+    }
+    (resp[4].to_u16() << 8) | resp[5].to_u16()
+}
+
+pub fn ViaClient.set_keycode(
+    mut c: ViaClient,
+    layer: u8,
+    row: u8,
+    col: u8,
+    keycode: u16,
+) needs { PlatformNative, std.sys.Clock } fails { ViaError } {
+    let hi = ((keycode >> 8) & 0xFFu16).to_u8()
+    let lo = (keycode & 0xFFu16).to_u8()
+    let req: [u8; 5] = [layer, row, col, hi, lo]
+    let _ = c.transport.transact(CMD_DYNAMIC_KEYMAP_SET_KEYCODE, req)?
+}
+
+pub fn ViaClient.set_keycode_verified(
+    mut c: ViaClient,
+    layer: u8,
+    row: u8,
+    col: u8,
+    keycode: u16,
+) -> u16 needs { PlatformNative, std.sys.Clock } fails { ViaError } {
+    c.set_keycode(layer, row, col, keycode)?
+    c.get_keycode(layer, row, col)?
+}
+
+pub fn ViaClient.read_full_keymap(
+    mut c: ViaClient,
+    rows: u64,
+    cols: u64,
+) -> Vec<Vec<u16>> needs { PlatformNative, std.sys.Clock } fails { ViaError } {
+    let layers = c.layer_count
+    let total_bytes = layers * rows * cols * 2
+    let buffer: Vec<u8> = []
+    let chunk: u64 = 28
+    let offset: u64 = 0
+    while offset < total_bytes {
+        let rem = total_bytes - offset
+        let size = if chunk < rem { chunk } else { rem }
+        let off16 = offset.to_u16()
+        let off_hi = ((off16 >> 8) & 0xFFu16).to_u8()
+        let off_lo = (off16 & 0xFFu16).to_u8()
+        let req: [u8; 3] = [off_hi, off_lo, size.to_u8()]
+        let resp = c.transact_idempotent_read(CMD_KEYMAP_GET_BUFFER, req)?
+        if resp[0] != CMD_KEYMAP_GET_BUFFER || resp[1] != off_hi || resp[2] != off_lo || resp[3] != size.to_u8() {
+            fail ViaError.Verification { reason: "Unexpected VIA keymap buffer echo" }
+        }
+        let i: u64 = 0
+        while i < size {
+            buffer.push(resp[4 + i])
+            i += 1
+        }
+        offset += size
+    }
+    decode_keymap_buffer(buffer, rows, cols, layers)
+}
+
+pub fn ViaClient.get_encoder(
+    mut c: ViaClient,
+    layer: u8,
+    encoder_id: u8,
+    clockwise: bool,
+) -> u16 needs { PlatformNative, std.sys.Clock } fails { ViaError } {
+    if c.protocol_version < 10u16 {
+        return 0u16
+    }
+    let dir: u8 = if clockwise { 1u8 } else { 0u8 }
+    let req: [u8; 3] = [layer, encoder_id, dir]
+    let resp = c.transact_idempotent_read(CMD_GET_ENCODER, req)?
+    if resp[0] != CMD_GET_ENCODER || resp[1] != layer || resp[2] != encoder_id || resp[3] != dir {
+        fail ViaError.Verification { reason: "Unexpected VIA encoder readback" }
+    }
+    (resp[4].to_u16() << 8) | resp[5].to_u16()
+}
+
+pub fn ViaClient.set_encoder(
+    mut c: ViaClient,
+    layer: u8,
+    encoder_id: u8,
+    clockwise: bool,
+    keycode: u16,
+) needs { PlatformNative, std.sys.Clock } fails { ViaError } {
+    if c.protocol_version < 10u16 {
+        return
+    }
+    let dir: u8 = if clockwise { 1u8 } else { 0u8 }
+    let hi = ((keycode >> 8) & 0xFFu16).to_u8()
+    let lo = (keycode & 0xFFu16).to_u8()
+    let req: [u8; 5] = [layer, encoder_id, dir, hi, lo]
+    let _ = c.transport.transact(CMD_SET_ENCODER, req)?
+}
+
+pub fn ViaClient.set_encoder_verified(
+    mut c: ViaClient,
+    layer: u8,
+    encoder_id: u8,
+    clockwise: bool,
+    keycode: u16,
+) -> u16 needs { PlatformNative, std.sys.Clock } fails { ViaError } {
+    if c.protocol_version < 10u16 {
+        fail ViaError.Verification { reason: "Encoder mapping unavailable on this firmware" }
+    }
+    c.set_encoder(layer, encoder_id, clockwise, keycode)?
+    c.get_encoder(layer, encoder_id, clockwise)?
+}
+
+pub fn ViaClient.get_switch_matrix_state(
+    mut c: ViaClient,
+    rows: u64,
+    cols: u64,
+) -> Vec<(u64, u64)> needs { PlatformNative, std.sys.Clock } fails { ViaError } {
+    let v12 = c.protocol_version >= 0x000Cu16
+    let resp = if v12 {
+        let p: [u8; 2] = [KB_VALUE_SWITCH_MATRIX_STATE, 0x00u8]
+        c.transport.transact(CMD_GET_KEYBOARD_VALUE, p)?
+    } else {
+        let p: [u8; 1] = [KB_VALUE_SWITCH_MATRIX_STATE]
+        c.transport.transact(CMD_GET_KEYBOARD_VALUE, p)?
+    }
+    let data_start: u64 = if v12 { 3 } else { 2 }
+    let bytes_per_row: u64 = (cols + 7) / 8
+    let pressed: Vec<(u64, u64)> = []
+    let r: u64 = 0
+    while r < rows {
+        let row_mask: u32 = 0u32
+        let b: u64 = 0
+        while b < bytes_per_row {
+            let idx = data_start + r * bytes_per_row + b
+            let byte_val: u32 = if idx < 32 { resp[idx].to_u32() } else { 0u32 }
+            row_mask = (row_mask << 8) | byte_val
+            b += 1
+        }
+        let col: u64 = 0
+        while col < cols {
+            if ((row_mask >> col.to_u32()) & 1u32) != 0u32 {
+                pressed.push((r, col))
+            }
+            col += 1
+        }
+        r += 1
+    }
+    pressed
+}
+
+pub fn ViaClient.read_macros_buffer(mut c: ViaClient) -> Vec<u8> needs { PlatformNative, std.sys.Clock } fails { ViaError } {
+    let size = c.macro_buffer_size
+    if size == 0 {
+        return []
+    }
+    let out: Vec<u8> = []
+    let chunk: u64 = 28
+    let offset: u64 = 0
+    while offset < size {
+        let rem = size - offset
+        let len = if chunk < rem { chunk } else { rem }
+        let off16 = offset.to_u16()
+        let hi = ((off16 >> 8) & 0xFFu16).to_u8()
+        let lo = (off16 & 0xFFu16).to_u8()
+        let req: [u8; 3] = [hi, lo, len.to_u8()]
+        let resp = c.transact_idempotent_read(CMD_MACRO_GET_BUFFER, req)?
+        if resp[0] != CMD_MACRO_GET_BUFFER {
+            fail ViaError.Verification { reason: "Macro storage unavailable" }
+        }
+        let i: u64 = 0
+        while i < len {
+            out.push(resp[4 + i])
+            i += 1
+        }
+        offset += len
+    }
+    out
+}
+
+pub fn ViaClient.write_macros_buffer(mut c: ViaClient, raw_bytes: [u8]) needs { PlatformNative, std.sys.Clock } fails { ViaError } {
+    let cap = c.macro_buffer_size
+    if cap == 0 || raw_bytes.len() > cap {
+        fail ViaError.Verification { reason: "Macro bank exceeds onboard storage" }
+    }
+    let padded: Vec<u8> = []
+    for b in raw_bytes {
+        padded.push(b)
+    }
+    while padded.len() < cap {
+        padded.push(0u8)
+    }
+    let chunk: u64 = 28
+    let offset: u64 = 0
+    while offset < padded.len() {
+        let rem = padded.len() - offset
+        let len = if chunk < rem { chunk } else { rem }
+        let off16 = offset.to_u16()
+        let hi = ((off16 >> 8) & 0xFFu16).to_u8()
+        let lo = (off16 & 0xFFu16).to_u8()
+        let payload: Vec<u8> = [hi, lo, len.to_u8()]
+        let i: u64 = 0
+        while i < len {
+            payload.push(padded[offset + i])
+            i += 1
+        }
+        let _ = c.transport.transact(CMD_MACRO_SET_BUFFER, payload)?
+        offset += len
+    }
+    let verify = c.read_macros_buffer()?
+    if verify.len() != padded.len() {
+        fail ViaError.Verification { reason: "Macro readback differs from the requested bank" }
+    }
+    let k: u64 = 0
+    while k < padded.len() {
+        if verify[k] != padded[k] {
+            fail ViaError.Verification { reason: "Macro readback differs from the requested bank" }
+        }
+        k += 1
+    }
+}
+
+pub fn ViaClient.read_tap_dance(
+    mut c: ViaClient,
+    idx: u8,
+) -> VialTapDanceEntry needs { PlatformNative, std.sys.Clock } fails { ViaError } {
+    let req: [u8; 3] = [VIAL_DYNAMIC_ENTRY_OP, DYNAMIC_VIAL_TAP_DANCE_GET, idx]
+    let resp = c.transact_idempotent_read(CMD_VIAL_PREFIX, req)?
+    if resp[0] != 0u8 {
+        fail ViaError.TapDanceRejected { slot: idx, status: resp[0] }
+    }
+    VialTapDanceEntry {
+        on_tap: resp[1].to_u16() | (resp[2].to_u16() << 8)
+        on_hold: resp[3].to_u16() | (resp[4].to_u16() << 8)
+        on_double_tap: resp[5].to_u16() | (resp[6].to_u16() << 8)
+        on_tap_hold: resp[7].to_u16() | (resp[8].to_u16() << 8)
+        tapping_term_ms: resp[9].to_u16() | (resp[10].to_u16() << 8)
+    }
+}
+
+pub fn ViaClient.write_tap_dance(
+    mut c: ViaClient,
+    idx: u8,
+    entry: VialTapDanceEntry,
+) needs { PlatformNative, std.sys.Clock } fails { ViaError } {
+    let payload: [u8; 13] = [
+        VIAL_DYNAMIC_ENTRY_OP,
+        DYNAMIC_VIAL_TAP_DANCE_SET,
+        idx,
+        (entry.on_tap & 0xFFu16).to_u8(),
+        ((entry.on_tap >> 8) & 0xFFu16).to_u8(),
+        (entry.on_hold & 0xFFu16).to_u8(),
+        ((entry.on_hold >> 8) & 0xFFu16).to_u8(),
+        (entry.on_double_tap & 0xFFu16).to_u8(),
+        ((entry.on_double_tap >> 8) & 0xFFu16).to_u8(),
+        (entry.on_tap_hold & 0xFFu16).to_u8(),
+        ((entry.on_tap_hold >> 8) & 0xFFu16).to_u8(),
+        (entry.tapping_term_ms & 0xFFu16).to_u8(),
+        ((entry.tapping_term_ms >> 8) & 0xFFu16).to_u8(),
+    ]
+    let _ = c.transport.transact(CMD_VIAL_PREFIX, payload)?
+    let rb = c.read_tap_dance(idx)?
+    if rb != entry {
+        fail ViaError.Verification { reason: "Tap Dance readback differs from the requested gesture" }
+    }
+}
+
+pub fn ViaClient.read_all_tap_dances(mut c: ViaClient) -> Vec<VialTapDanceEntry> needs { PlatformNative, std.sys.Clock } {
+    let out: Vec<VialTapDanceEntry> = []
+    let i: u8 = 0u8
+    while i < c.tap_dance_count {
+        let entry = try { c.read_tap_dance(i)? } catch { _ => VialTapDanceEntry.default() }
+        out.push(entry)
+        i += 1
+    }
+    out
+}
+
+pub fn ViaClient.reset_keymap(mut c: ViaClient) needs { PlatformNative, std.sys.Clock } fails { ViaError } {
+    let empty: [u8; 0] = []
+    let _ = c.transport.transact(CMD_DYNAMIC_KEYMAP_RESET, empty)?
+}

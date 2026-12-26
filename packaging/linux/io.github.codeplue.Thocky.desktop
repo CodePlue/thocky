@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Thocky
+GenericName=Keyboard & MacroPad Studio
+Comment=Modern, ergonomic native configurator for VIA and Vial keyboards & macropads
+TryExec=thocky
+Exec=thocky
+Icon=io.github.codeplue.Thocky
+Terminal=false
+Categories=Utility;Settings;HardwareSettings;
+Keywords=keyboard;macropad;via;vial;qmk;macro;remap;hid;thocky;
+StartupWMClass=thocky

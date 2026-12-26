@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.codeplue.Thocky</id>
+  <name>Thocky</name>
+  <summary>Modern, ergonomic native configurator for VIA and Vial keyboards &amp; macropads</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <description>
+    <p>
+      Thocky is a fast, native, zero-browser desktop alternative to VIA and Vial.
+      Configure keymaps, layers, tap/double-tap/hold gestures, named macros, and live
+      hold-rhythm timing directly over USB HID without WebHID, Chrome, or Electron.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.codeplue.Thocky.desktop</launchable>
+  <url type="homepage">https://codeplue.github.io/thocky/</url>
+  <url type="bugtracker">https://github.com/CodePlue/thocky/issues</url>
+  <url type="vcs-browser">https://github.com/CodePlue/thocky</url>
+  <categories>
+    <category>Utility</category>
+    <category>Settings</category>
+    <category>HardwareSettings</category>
+  </categories>
+  <keywords>
+    <keyword>keyboard</keyword>
+    <keyword>macropad</keyword>
+    <keyword>via</keyword>
+    <keyword>vial</keyword>
+    <keyword>qmk</keyword>
+    <keyword>macro</keyword>
+    <keyword>remap</keyword>
+  </keywords>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Thocky native desktop studio</caption>
+      <image>https://codeplue.github.io/thocky/hero-banner.jpg</image>
+    </screenshot>
+  </screenshots>
+  <releases>
+    <release version="0.3.0" date="2026-12-26" />
+  </releases>
+  <content_rating type="oars-1.1" />
+</component>

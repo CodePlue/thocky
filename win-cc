@@ -1,0 +1,25 @@
+#!/bin/sh
+SPLAT="${XWIN_SPLAT:-$HOME/.cache/xwin-sdk/splat}"
+is_compile=0
+for arg in "$@"; do
+    if [ "$arg" = "-c" ] || [ "$arg" = "-E" ] || [ "$arg" = "-fsyntax-only" ]; then
+        is_compile=1
+        break
+    fi
+done
+if [ "$is_compile" = "1" ]; then
+    exec clang \
+        -isystem "$SPLAT/crt/include" \
+        -isystem "$SPLAT/sdk/include/ucrt" \
+        -isystem "$SPLAT/sdk/include/um" \
+        -isystem "$SPLAT/sdk/include/shared" \
+        -Wno-pragma-pack \
+        "$@"
+else
+    exec clang \
+        -fuse-ld=lld \
+        -L"$SPLAT/crt/lib/x86_64" \
+        -L"$SPLAT/sdk/lib/ucrt/x86_64" \
+        -L"$SPLAT/sdk/lib/um/x86_64" \
+        "$@"
+fi

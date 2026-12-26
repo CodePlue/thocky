@@ -1,0 +1,989 @@
+namespace thocky_core
+
+/// Determine whether a `KeyEntry` on a plain (non-Vial) VIA board needs the host-side gesture engine.
+pub fn needs_host_gestures_on_plain_via(entry: KeyEntry) -> bool {
+    if entry.has_gesture(.DoubleTap) || entry.has_gesture(.TapHold) {
+        return true
+    }
+    if entry.hold is .Some(hold) {
+        if !hold.is_empty() {
+            return try_compile_mod_or_layer_tap(entry.tap.qmk_code, hold.qmk_code).is_none()
+        }
+    }
+    false
+}
+
+/// Projection used for writes and matching local gestures on re-read.
+pub fn onboard_keycode(entry: KeyEntry) -> u16 {
+    if entry.app_mode == Option<AppGestureMode>.Some(.AppOnly) {
+        return 0u16
+    }
+    if entry.hold is .Some(hold) {
+        if try_compile_mod_or_layer_tap(entry.tap.qmk_code, hold.qmk_code) is .Some(mt) {
+            return mt
+        }
+    }
+    entry.tap.qmk_code
+}
+
+/// Runtime gesture binding for a single physical matrix coordinate `(row, col)`.
+pub struct HostGestureBinding {
+    pub row: u64
+    pub col: u64
+    pub label: str
+    pub tap: Option<GestureAction>
+    pub double_tap: Option<GestureAction>
+    pub hold: Option<GestureAction>
+    pub tap_hold: Option<GestureAction>
+    pub term_ms: TappingTermMs
+}
+
+pub fn HostGestureBinding.from_entry(row: u64, col: u64, entry: KeyEntry) -> HostGestureBinding {
+    HostGestureBinding {
+        row
+        col
+        label: entry.display_label()
+        tap: entry.gesture_cloned(.Tap)
+        double_tap: entry.gesture_cloned(.DoubleTap)
+        hold: entry.gesture_cloned(.Hold)
+        tap_hold: entry.gesture_cloned(.TapHold)
+        term_ms: entry.term_ms
+    }
+}
+
+pub fn HostGestureBinding.for_workspace(row: u64, col: u64, entry: KeyEntry) -> HostGestureBinding {
+    let binding = HostGestureBinding.from_entry(row, col, entry)
+    if entry.app_mode == Option<AppGestureMode>.Some(.KeepTap) {
+        binding.tap = .None
+        if onboard_keycode(entry) != entry.tap.qmk_code {
+            binding.hold = .None
+        }
+    }
+    binding
+}
+
+pub fn HostGestureBinding.has_double_stage(b: HostGestureBinding) -> bool {
+    b.double_tap.is_some() || b.tap_hold.is_some()
+}
+
+@derive(Copy, Eq)
+priv enum ButtonPhase {
+    Idle
+    FirstDown { since_ms: u64 }
+    FirstHeld { last_repeat_ms: u64, held_mod_evdev: Option<u16> }
+    WaitSecondDown { released_at_ms: u64 }
+    SecondDown { since_ms: u64 }
+    SecondHeld { last_repeat_ms: u64, held_mod_evdev: Option<u16> }
+}
+
+/// Output event when the gesture state machine resolves a gesture.
+pub struct TriggeredGesture {
+    pub row: u64
+    pub col: u64
+    pub kind: GestureKind
+    pub action: GestureAction
+    pub is_repeat: bool
+}
+
+priv fn coord_key(row: u64, col: u64) -> u64 {
+    (row << 16) | (col & 0xFFFF)
+}
+
+/// Stateful host-side Tap / Double-Tap / Hold / Tap+Hold engine across all managed matrix switches.
+pub struct HostGestureEngine {
+    pub bindings: Vec<HostGestureBinding>
+    phases: Map<u64, ButtonPhase>
+    pub macros: Vec<ViaMacroSlot>
+}
+
+pub fn HostGestureEngine.new() -> HostGestureEngine {
+    HostGestureEngine {
+        bindings: []
+        phases: Map.new()
+        macros: []
+    }
+}
+
+/// Replace active host-gesture bindings. Returns any held modifier evdev codes belonging to dropped bindings.
+pub fn HostGestureEngine.set_bindings(
+    mut eng: HostGestureEngine,
+    move list: Vec<HostGestureBinding>,
+    move macros: Vec<ViaMacroSlot>,
+) -> Vec<u16> {
+    let release_mods: Vec<u16> = []
+    let keep_keys: Set<u64> = Set.new()
+    for b in list {
+        let _ = keep_keys.insert(coord_key(b.row, b.col))
+    }
+
+    let next_phases: Map<u64, ButtonPhase> = Map.new()
+    eng.phases.for_each { k, phase =>
+        if keep_keys.contains(k) {
+            next_phases.insert(k, phase)
+        } else {
+            match phase {
+                .FirstHeld { held_mod_evdev: .Some(m), .. } => release_mods.push(m)
+                .SecondHeld { held_mod_evdev: .Some(m), .. } => release_mods.push(m)
+                _ => {}
+            }
+        }
+    }
+    eng.phases = move next_phases
+    eng.bindings = move list
+    eng.macros = move macros
+    release_mods
+}
+
+pub fn HostGestureEngine.is_active(eng: HostGestureEngine) -> bool {
+    !eng.bindings.is_empty()
+}
+
+/// Advance the gesture state machine given currently pressed matrix coordinates and monotonic `now_ms`.
+pub fn HostGestureEngine.tick(
+    mut eng: HostGestureEngine,
+    pressed_now: Vec<(u64, u64)>,
+    now_ms: u64,
+) -> (Vec<TriggeredGesture>, Vec<u16>) {
+    let pressed_set: Set<u64> = Set.new()
+    for coord in pressed_now {
+        let _ = pressed_set.insert(coord_key(coord.0, coord.1))
+    }
+
+    let fired: Vec<TriggeredGesture> = []
+    let release_mods: Vec<u16> = []
+
+    for binding in eng.bindings {
+        let key = coord_key(binding.row, binding.col)
+        let down = pressed_set.contains(key)
+        let term = binding.term_ms.as_u64()
+        let phase = eng.phases.lookup(key) ?? ButtonPhase.Idle
+
+        match phase {
+            .Idle => {
+                if down {
+                    eng.phases.insert(key, .FirstDown { since_ms: now_ms })
+                }
+            }
+            .FirstDown { since_ms } => {
+                if !down {
+                    if binding.has_double_stage() {
+                        eng.phases.insert(key, .WaitSecondDown { released_at_ms: now_ms })
+                    } else {
+                        eng.phases.insert(key, .Idle)
+                        if binding.tap is .Some(act) {
+                            fired.push(TriggeredGesture {
+                                row: binding.row
+                                col: binding.col
+                                kind: .Tap
+                                action: act.clone()
+                                is_repeat: false
+                            })
+                        }
+                    }
+                } else if now_ms >= since_ms && (now_ms - since_ms) >= term {
+                    let held_mod = match binding.hold {
+                        .Some(a) => pure_modifier_evdev(a.qmk_code)
+                        .None => Option<u16>.None
+                    }
+                    eng.phases.insert(key, .FirstHeld { last_repeat_ms: now_ms, held_mod_evdev: held_mod })
+                    let chosen = match binding.hold {
+                        .Some(a) => Option<GestureAction>.Some(a.clone())
+                        .None => match binding.tap {
+                            .Some(t) => Option<GestureAction>.Some(t.clone())
+                            .None => Option<GestureAction>.None
+                        }
+                    }
+                    if chosen is .Some(act) {
+                        fired.push(TriggeredGesture {
+                            row: binding.row
+                            col: binding.col
+                            kind: .Hold
+                            action: move act
+                            is_repeat: false
+                        })
+                    }
+                }
+            }
+            .FirstHeld { last_repeat_ms, held_mod_evdev } => {
+                if !down {
+                    if held_mod_evdev is .Some(m) {
+                        release_mods.push(m)
+                    }
+                    eng.phases.insert(key, .Idle)
+                } else if binding.hold is .Some(act) {
+                    if is_repeatable_media(act.qmk_code) && now_ms >= last_repeat_ms && (now_ms - last_repeat_ms) >= 120 {
+                        eng.phases.insert(key, .FirstHeld { last_repeat_ms: now_ms, held_mod_evdev })
+                        fired.push(TriggeredGesture {
+                            row: binding.row
+                            col: binding.col
+                            kind: .Hold
+                            action: act.clone()
+                            is_repeat: true
+                        })
+                    }
+                }
+            }
+            .WaitSecondDown { released_at_ms } => {
+                if down {
+                    eng.phases.insert(key, .SecondDown { since_ms: now_ms })
+                } else if now_ms >= released_at_ms && (now_ms - released_at_ms) >= term {
+                    eng.phases.insert(key, .Idle)
+                    if binding.tap is .Some(act) {
+                        fired.push(TriggeredGesture {
+                            row: binding.row
+                            col: binding.col
+                            kind: .Tap
+                            action: act.clone()
+                            is_repeat: false
+                        })
+                    }
+                }
+            }
+            .SecondDown { since_ms } => {
+                if !down {
+                    eng.phases.insert(key, .Idle)
+                    let chosen = match binding.double_tap {
+                        .Some(a) => Option<GestureAction>.Some(a.clone())
+                        .None => match binding.tap {
+                            .Some(t) => Option<GestureAction>.Some(t.clone())
+                            .None => Option<GestureAction>.None
+                        }
+                    }
+                    if chosen is .Some(act) {
+                        fired.push(TriggeredGesture {
+                            row: binding.row
+                            col: binding.col
+                            kind: .DoubleTap
+                            action: move act
+                            is_repeat: false
+                        })
+                    }
+                } else if now_ms >= since_ms && (now_ms - since_ms) >= term {
+                    let held_mod = match binding.tap_hold {
+                        .Some(a) => pure_modifier_evdev(a.qmk_code)
+                        .None => Option<u16>.None
+                    }
+                    eng.phases.insert(key, .SecondHeld { last_repeat_ms: now_ms, held_mod_evdev: held_mod })
+                    let chosen = match binding.tap_hold {
+                        .Some(a) => Option<GestureAction>.Some(a.clone())
+                        .None => match binding.double_tap {
+                            .Some(d) => Option<GestureAction>.Some(d.clone())
+                            .None => match binding.hold {
+                                .Some(h) => Option<GestureAction>.Some(h.clone())
+                                .None => Option<GestureAction>.None
+                            }
+                        }
+                    }
+                    if chosen is .Some(act) {
+                        fired.push(TriggeredGesture {
+                            row: binding.row
+                            col: binding.col
+                            kind: .TapHold
+                            action: move act
+                            is_repeat: false
+                        })
+                    }
+                }
+            }
+            .SecondHeld { last_repeat_ms, held_mod_evdev } => {
+                if !down {
+                    if held_mod_evdev is .Some(m) {
+                        release_mods.push(m)
+                    }
+                    eng.phases.insert(key, .Idle)
+                } else if binding.tap_hold is .Some(act) {
+                    if is_repeatable_media(act.qmk_code) && now_ms >= last_repeat_ms && (now_ms - last_repeat_ms) >= 120 {
+                        eng.phases.insert(key, .SecondHeld { last_repeat_ms: now_ms, held_mod_evdev })
+                        fired.push(TriggeredGesture {
+                            row: binding.row
+                            col: binding.col
+                            kind: .TapHold
+                            action: act.clone()
+                            is_repeat: true
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    (move fired, move release_mods)
+}
+
+priv fn is_repeatable_media(qmk: u16) -> bool {
+    qmk == 0x00A9u16 || qmk == 0x00AAu16 || qmk == 0x00BDu16 || qmk == 0x00BEu16
+}
+
+priv fn pure_modifier_evdev(qmk: u16) -> Option<u16> {
+    match qmk {
+        0x00E0u16 => .Some(29u16)
+        0x00E1u16 => .Some(42u16)
+        0x00E2u16 => .Some(56u16)
+        0x00E3u16 => .Some(125u16)
+        0x00E4u16 => .Some(97u16)
+        0x00E5u16 => .Some(54u16)
+        0x00E6u16 => .Some(100u16)
+        0x00E7u16 => .Some(126u16)
+        _ => .None
+    }
+}
+
+/// First-class deterministic recording executor for unit tests.
+pub struct RecordingExecutor {
+    pub commands: Vec<Vec<str>>
+    pub sleeps_ms: Vec<u64>
+    pub fail_on_call: Option<u64>
+    pub call_count: u64
+}
+
+pub fn RecordingExecutor.new() -> RecordingExecutor {
+    RecordingExecutor {
+        commands: []
+        sleeps_ms: []
+        fail_on_call: .None
+        call_count: 0
+    }
+}
+
+/// Virtual desktop input executor:
+/// - `Auto`: prefers built-in native input (Linux `/dev/uinput` or Windows Win32 `SendInput`,
+///   zero external daemons, sub-ms latency) and falls back to `ydotool` on Linux if `/dev/uinput`
+///   is not accessible yet.
+/// - `Ydotool`: forces external `ydotool` CLI fallback (Linux).
+/// - `Recording`: deterministic recording fake for unit tests.
+pub enum ActionExecutor {
+    Auto { pub uinput: Option<UinputDevice>, pub uinput_tried: bool, pub ydotool_socket: Option<str> }
+    Ydotool { pub socket: Option<str> }
+    Recording { pub rec: RecordingExecutor }
+}
+
+pub fn ActionExecutor.auto(move ydotool_socket: Option<str>) -> ActionExecutor {
+    ActionExecutor.Auto {
+        uinput: .None
+        uinput_tried: false
+        ydotool_socket: move ydotool_socket
+    }
+}
+
+pub fn ActionExecutor.close(mut exec: ActionExecutor) needs { PlatformNative } {
+    let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None })
+    match move cur {
+        .Auto { uinput, ydotool_socket, .. } => {
+            if uinput is .Some(dev) {
+                dev.close()
+            }
+            exec = .Auto { uinput: .None, uinput_tried: false, ydotool_socket: move ydotool_socket }
+        }
+        other => {
+            exec = move other
+        }
+    }
+}
+
+/// Build a full child-process environment inheriting all valid UTF-8 entries from the current
+/// process while overriding or appending `key=value`. Required because `std.sys.Command.env = .Some(...)`
+/// replaces the entire child environment rather than merging with it.
+pub fn build_env_with_override(key: str, value: str) -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    let raw_vars = std.sys.Env.vars_bytes()
+    for entry in move raw_vars {
+        let k_opt = try { Option<str>.Some(std.text.from_utf8_slice(entry.key.view_of())?) } catch { std.Malformed { .. } => Option<str>.None }
+        let v_opt = try { Option<str>.Some(std.text.from_utf8_slice(entry.value.view_of())?) } catch { std.Malformed { .. } => Option<str>.None }
+        if k_opt is .Some(k) {
+            if v_opt is .Some(v) {
+                if !k.is_empty() && k != key && !k.contains("=") {
+                    entries.push("$k=$v")
+                }
+            }
+        }
+    }
+    entries.push("$key=$value")
+    entries
+}
+
+priv fn spawn_ydotool(
+    socket: Option<str>,
+    args: Vec<str>,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { GestureExecError } {
+    let env_opt: Option<Vec<str>> = .None
+    if socket is .Some(sock) {
+        let exists = try { std.sys.Fs.exists(sock)? } catch { std.sys.IoError { .. } => false }
+        if exists {
+            env_opt = .Some(build_env_with_override("YDOTOOL_SOCKET", sock))
+        }
+    }
+    let cmd = std.sys.Command {
+        program: "ydotool"
+        args: args.clone()
+        cwd: ""
+        env: move env_opt
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 5_000_000_000
+    }
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail GestureExecError.SpawnFailed {
+            command: "ydotool"
+            message: kind.message()
+        }
+    }
+    match out.status {
+        .Code { code: 0u8 } => {}
+        .Code { code } => fail GestureExecError.NonZeroExit {
+            command: "ydotool"
+            status: "code $code"
+            stderr: out.stderr.trim()
+        }
+        .Signal { number } => fail GestureExecError.NonZeroExit {
+            command: "ydotool"
+            status: "signal $number"
+            stderr: out.stderr.trim()
+        }
+        .Unknown => fail GestureExecError.NonZeroExit {
+            command: "ydotool"
+            status: "unknown"
+            stderr: out.stderr.trim()
+        }
+    }
+}
+
+priv fn ActionExecutor.ensure_uinput(
+    mut exec: ActionExecutor,
+) -> bool needs { PlatformNative } {
+    let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None })
+    match move cur {
+        .Auto { uinput, uinput_tried, ydotool_socket } => {
+            if uinput.is_some() {
+                exec = .Auto { uinput: move uinput, uinput_tried: true, ydotool_socket: move ydotool_socket }
+                return true
+            }
+            if uinput_tried {
+                exec = .Auto { uinput: .None, uinput_tried: true, ydotool_socket: move ydotool_socket }
+                return false
+            }
+            let opened = try {
+                Option<UinputDevice>.Some(UinputDevice.open()?)
+            } catch {
+                DeviceIoError.UnsupportedPlatform { .. } | DeviceIoError.Io { .. } => Option<UinputDevice>.None
+            }
+            let ok = opened.is_some()
+            exec = .Auto { uinput: move opened, uinput_tried: true, ydotool_socket: move ydotool_socket }
+            ok
+        }
+        other => {
+            exec = move other
+            false
+        }
+    }
+}
+
+pub fn ActionExecutor.run_ydotool(
+    mut exec: ActionExecutor,
+    args: Vec<str>,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { GestureExecError } {
+    let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None })
+    match move cur {
+        .Auto { uinput, uinput_tried, ydotool_socket } => {
+            let sock_copy = match ydotool_socket {
+                .Some(s) => Option<str>.Some(s.clone())
+                .None => Option<str>.None
+            }
+            exec = .Auto { uinput: move uinput, uinput_tried, ydotool_socket: move ydotool_socket }
+            if std.os.windows() {
+                fail GestureExecError.Executor {
+                    operation: "Win32.SendInput"
+                    message: "Windows virtual input backend unavailable"
+                }
+            }
+            spawn_ydotool(sock_copy, args)?
+        }
+        .Ydotool { socket } => {
+            let sock_copy = match socket {
+                .Some(s) => Option<str>.Some(s.clone())
+                .None => Option<str>.None
+            }
+            exec = .Ydotool { socket: move socket }
+            spawn_ydotool(sock_copy, args)?
+        }
+        .Recording { rec } => {
+            let r = rec
+            r.call_count += 1
+            let current = r.call_count
+            r.commands.push(args.clone())
+            let should_fail = match r.fail_on_call {
+                .Some(n) => n == current
+                .None => false
+            }
+            exec = .Recording { rec: move r }
+            if should_fail {
+                fail GestureExecError.Executor {
+                    operation: "RecordingExecutor.run"
+                    message: "injected failure at call $current"
+                }
+            }
+        }
+    }
+}
+
+pub fn ActionExecutor.send_key_down(
+    mut exec: ActionExecutor,
+    ev: u16,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, PlatformNative } fails { GestureExecError } {
+    if exec.ensure_uinput() {
+        let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None })
+        match move cur {
+            .Auto { uinput, uinput_tried, ydotool_socket } => {
+                let err_opt: Option<DeviceIoError> = match uinput {
+                    .Some(dev) => {
+                        let r = try { dev.key_down(ev)?; Option<DeviceIoError>.None } catch { e => Option<DeviceIoError>.Some(move e) }
+                        exec = .Auto { uinput: .Some(move dev), uinput_tried, ydotool_socket: move ydotool_socket }
+                        r
+                    }
+                    .None => {
+                        exec = .Auto { uinput: .None, uinput_tried, ydotool_socket: move ydotool_socket }
+                        .None
+                    }
+                }
+                if err_opt is .Some(e) {
+                    fail GestureExecError.Executor { operation: "Uinput.key_down", message: e.describe() }
+                }
+                return
+            }
+            other => { exec = move other }
+        }
+    }
+    exec.run_ydotool(["key", "${ev}:1"])?
+}
+
+pub fn ActionExecutor.send_key_up(
+    mut exec: ActionExecutor,
+    ev: u16,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, PlatformNative } fails { GestureExecError } {
+    if exec.ensure_uinput() {
+        let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None })
+        match move cur {
+            .Auto { uinput, uinput_tried, ydotool_socket } => {
+                let err_opt: Option<DeviceIoError> = match uinput {
+                    .Some(dev) => {
+                        let r = try { dev.key_up(ev)?; Option<DeviceIoError>.None } catch { e => Option<DeviceIoError>.Some(move e) }
+                        exec = .Auto { uinput: .Some(move dev), uinput_tried, ydotool_socket: move ydotool_socket }
+                        r
+                    }
+                    .None => {
+                        exec = .Auto { uinput: .None, uinput_tried, ydotool_socket: move ydotool_socket }
+                        .None
+                    }
+                }
+                if err_opt is .Some(e) {
+                    fail GestureExecError.Executor { operation: "Uinput.key_up", message: e.describe() }
+                }
+                return
+            }
+            other => { exec = move other }
+        }
+    }
+    exec.run_ydotool(["key", "${ev}:0"])?
+}
+
+pub fn ActionExecutor.send_key_tap(
+    mut exec: ActionExecutor,
+    ev: u16,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, PlatformNative } fails { GestureExecError } {
+    if exec.ensure_uinput() {
+        let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None })
+        match move cur {
+            .Auto { uinput, uinput_tried, ydotool_socket } => {
+                let err_opt: Option<DeviceIoError> = match uinput {
+                    .Some(dev) => {
+                        let r = try { dev.key_tap(ev)?; Option<DeviceIoError>.None } catch { e => Option<DeviceIoError>.Some(move e) }
+                        exec = .Auto { uinput: .Some(move dev), uinput_tried, ydotool_socket: move ydotool_socket }
+                        r
+                    }
+                    .None => {
+                        exec = .Auto { uinput: .None, uinput_tried, ydotool_socket: move ydotool_socket }
+                        .None
+                    }
+                }
+                if err_opt is .Some(e) {
+                    fail GestureExecError.Executor { operation: "Uinput.key_tap", message: e.describe() }
+                }
+                return
+            }
+            other => { exec = move other }
+        }
+    }
+    exec.run_ydotool(["key", "${ev}:1", "${ev}:0"])?
+}
+
+pub fn ActionExecutor.send_chord(
+    mut exec: ActionExecutor,
+    mod_evs: Vec<u16>,
+    base_ev: u16,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, PlatformNative } fails { GestureExecError } {
+    if exec.ensure_uinput() {
+        for m in mod_evs {
+            exec.send_key_down(m)?
+        }
+        exec.send_key_tap(base_ev)?
+        let i = mod_evs.len()
+        while i > 0 {
+            i -= 1
+            exec.send_key_up(mod_evs[i])?
+        }
+        return
+    }
+    let args: Vec<str> = ["key"]
+    for m in mod_evs { args.push("${m}:1") }
+    args.push("${base_ev}:1")
+    args.push("${base_ev}:0")
+    let i = mod_evs.len()
+    while i > 0 {
+        i -= 1
+        args.push("${mod_evs[i]}:0")
+    }
+    exec.run_ydotool(args)?
+}
+
+pub fn ActionExecutor.send_mouse_click(
+    mut exec: ActionExecutor,
+    ydotool_mask: u8,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, PlatformNative } fails { GestureExecError } {
+    if exec.ensure_uinput() {
+        let btn = match ydotool_mask {
+            0xC1u8 => BTN_RIGHT
+            0xC2u8 => BTN_MIDDLE
+            0xC3u8 => BTN_SIDE
+            0xC4u8 => BTN_EXTRA
+            _ => BTN_LEFT
+        }
+        let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None })
+        match move cur {
+            .Auto { uinput, uinput_tried, ydotool_socket } => {
+                let err_opt: Option<DeviceIoError> = match uinput {
+                    .Some(dev) => {
+                        let r = try { dev.mouse_click(btn)?; Option<DeviceIoError>.None } catch { e => Option<DeviceIoError>.Some(move e) }
+                        exec = .Auto { uinput: .Some(move dev), uinput_tried, ydotool_socket: move ydotool_socket }
+                        r
+                    }
+                    .None => {
+                        exec = .Auto { uinput: .None, uinput_tried, ydotool_socket: move ydotool_socket }
+                        .None
+                    }
+                }
+                if err_opt is .Some(e) {
+                    fail GestureExecError.Executor { operation: "Uinput.mouse_click", message: e.describe() }
+                }
+                return
+            }
+            other => { exec = move other }
+        }
+    }
+    exec.run_ydotool(["click", "0x${hex_u8(ydotool_mask)}"])?
+}
+
+pub fn ActionExecutor.send_mouse_move(
+    mut exec: ActionExecutor,
+    dx: i32,
+    dy: i32,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, PlatformNative } fails { GestureExecError } {
+    if dx == 0 && dy == 0 {
+        return
+    }
+    if exec.ensure_uinput() {
+        let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None })
+        match move cur {
+            .Auto { uinput, uinput_tried, ydotool_socket } => {
+                let err_opt: Option<DeviceIoError> = match uinput {
+                    .Some(dev) => {
+                        let r = try { dev.mouse_move(dx, dy, 0)?; Option<DeviceIoError>.None } catch { e => Option<DeviceIoError>.Some(move e) }
+                        exec = .Auto { uinput: .Some(move dev), uinput_tried, ydotool_socket: move ydotool_socket }
+                        r
+                    }
+                    .None => {
+                        exec = .Auto { uinput: .None, uinput_tried, ydotool_socket: move ydotool_socket }
+                        .None
+                    }
+                }
+                if err_opt is .Some(e) {
+                    fail GestureExecError.Executor { operation: "VirtualInput.mouse_move", message: e.describe() }
+                }
+                return
+            }
+            other => { exec = move other }
+        }
+    }
+    exec.run_ydotool(["mousemove", "--", "$dx", "$dy"])?
+}
+
+pub fn ActionExecutor.send_mouse_wheel(
+    mut exec: ActionExecutor,
+    wheel: i32,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, PlatformNative } fails { GestureExecError } {
+    if exec.ensure_uinput() {
+        let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None })
+        match move cur {
+            .Auto { uinput, uinput_tried, ydotool_socket } => {
+                let err_opt: Option<DeviceIoError> = match uinput {
+                    .Some(dev) => {
+                        let r = try { dev.mouse_move(0, 0, wheel)?; Option<DeviceIoError>.None } catch { e => Option<DeviceIoError>.Some(move e) }
+                        exec = .Auto { uinput: .Some(move dev), uinput_tried, ydotool_socket: move ydotool_socket }
+                        r
+                    }
+                    .None => {
+                        exec = .Auto { uinput: .None, uinput_tried, ydotool_socket: move ydotool_socket }
+                        .None
+                    }
+                }
+                if err_opt is .Some(e) {
+                    fail GestureExecError.Executor { operation: "Uinput.mouse_wheel", message: e.describe() }
+                }
+                return
+            }
+            other => { exec = move other }
+        }
+    }
+    exec.run_ydotool(["mousemove", "-w", "--", "0", "$wheel"])?
+}
+
+pub fn ActionExecutor.send_type_text(
+    mut exec: ActionExecutor,
+    text: str,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, PlatformNative } fails { GestureExecError } {
+    if text.is_empty() {
+        return
+    }
+    if exec.ensure_uinput() {
+        let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None })
+        match move cur {
+            .Auto { uinput, uinput_tried, ydotool_socket } => {
+                let (typed_ok, err_opt): (bool, Option<DeviceIoError>) = match uinput {
+                    .Some(dev) => {
+                        let r = try {
+                            (dev.type_text(text)?, Option<DeviceIoError>.None)
+                        } catch {
+                            e => (false, Option<DeviceIoError>.Some(move e))
+                        }
+                        exec = .Auto { uinput: .Some(move dev), uinput_tried, ydotool_socket: move ydotool_socket }
+                        r
+                    }
+                    .None => {
+                        exec = .Auto { uinput: .None, uinput_tried, ydotool_socket: move ydotool_socket }
+                        (false, .None)
+                    }
+                }
+                if err_opt is .Some(e) {
+                    fail GestureExecError.Executor { operation: "VirtualInput.type_text", message: e.describe() }
+                }
+                if typed_ok {
+                    return
+                }
+            }
+            other => { exec = move other }
+        }
+    }
+    exec.run_ydotool(["type", "--key-delay", "8", "--", text.clone()])?
+}
+
+pub fn ActionExecutor.sleep_ms(mut exec: ActionExecutor, ms: u64) needs { std.sys.Clock } {
+    let cur = std.mem.replace(mut exec, ActionExecutor.Ydotool { socket: .None })
+    match move cur {
+        .Auto { uinput, uinput_tried, ydotool_socket } => {
+            exec = .Auto { uinput: move uinput, uinput_tried, ydotool_socket: move ydotool_socket }
+            std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+        }
+        .Ydotool { socket } => {
+            exec = .Ydotool { socket: move socket }
+            std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+        }
+        .Recording { rec } => {
+            let r = rec
+            r.sleeps_ms.push(ms)
+            exec = .Recording { rec: move r }
+        }
+    }
+}
+
+/// Release a previously held modifier key.
+pub fn release_evdev_key(
+    mut exec: ActionExecutor,
+    evdev_code: u16,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, PlatformNative } fails { GestureExecError } {
+    exec.send_key_up(evdev_code)?
+}
+
+/// Execute a resolved `GestureAction` on the host desktop via `ActionExecutor`.
+pub fn execute_gesture_action(
+    mut exec: ActionExecutor,
+    action: GestureAction,
+    hold_only_if_mod: bool,
+    macros: Vec<ViaMacroSlot>,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, PlatformNative } fails { GestureExecError } {
+    // 1. VIA Macro slot (`M0–M15`, 0x7700..=0x770F)
+    if action.macro_slot() is .Some(slot_idx) {
+        let steps = if slot_idx < macros.len() && !macros[slot_idx].steps.is_empty() {
+            macros[slot_idx].steps.clone()
+        } else {
+            action.steps.clone()
+        }
+        execute_macro_steps(mut exec, steps)?
+        return
+    }
+
+    let qmk = action.qmk_code
+
+    // 2. Mouse buttons & wheel
+    if qmk_mouse_to_ydotool_click(qmk) is .Some(btn_hex) {
+        exec.send_mouse_click(btn_hex)?
+        return
+    }
+    if qmk == 0x00D9u16 {
+        exec.send_mouse_wheel(3)?
+        return
+    }
+    if qmk == 0x00DAu16 {
+        exec.send_mouse_wheel(-3)?
+        return
+    }
+    if qmk == 0x00CDu16 {
+        exec.send_mouse_move(0, -20)?
+        return
+    }
+    if qmk == 0x00CEu16 {
+        exec.send_mouse_move(0, 20)?
+        return
+    }
+    if qmk == 0x00CFu16 {
+        exec.send_mouse_move(-20, 0)?
+        return
+    }
+    if qmk == 0x00D0u16 {
+        exec.send_mouse_move(20, 0)?
+        return
+    }
+
+    // 3. Pure modifier key on Hold -> press down until physical release
+    if hold_only_if_mod {
+        if pure_modifier_evdev(qmk) is .Some(ev) {
+            exec.send_key_down(ev)?
+            return
+        }
+    }
+
+    // 4. QMK Modified Shortcut (`0x0100..=0x1FFF`)
+    if qmk >= 0x0100u16 && qmk <= 0x1FFFu16 {
+        let mods = (qmk >> 8) & 0x1Fu16
+        let base = qmk & 0x00FFu16
+        if qmk_basic_to_evdev(base) is .Some(base_ev) {
+            let mod_evs: Vec<u16> = []
+            let right = (mods & 0x10u16) != 0u16
+            if (mods & 0x01u16) != 0u16 { mod_evs.push(if right { 97u16 } else { 29u16 }) }
+            if (mods & 0x02u16) != 0u16 { mod_evs.push(if right { 54u16 } else { 42u16 }) }
+            if (mods & 0x04u16) != 0u16 { mod_evs.push(if right { 100u16 } else { 56u16 }) }
+            if (mods & 0x08u16) != 0u16 { mod_evs.push(if right { 126u16 } else { 125u16 }) }
+            exec.send_chord(mod_evs, base_ev)?
+            return
+        }
+    }
+
+    // 5. Basic or Media keycode
+    if qmk_basic_to_evdev(qmk) is .Some(ev) {
+        exec.send_key_tap(ev)?
+        return
+    }
+
+    // 6. Fallback: stored macro steps
+    if !action.steps.is_empty() {
+        execute_macro_steps(mut exec, action.steps)?
+    }
+}
+
+priv fn execute_macro_steps(
+    mut exec: ActionExecutor,
+    steps: Vec<MacroStep>,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, PlatformNative } fails { GestureExecError } {
+    let held_down: Vec<u16> = []
+    let failed: Option<GestureExecError> = .None
+
+    for step in steps {
+        let step_err: Option<GestureExecError> = try {
+            match step {
+                .Text { value } => {
+                    exec.send_type_text(value)?
+                }
+                .Key { code } => {
+                    if cp_name_to_evdev(code) is .Some(ev) {
+                        exec.send_key_down(ev)?
+                        held_down.push(ev)
+                    }
+                }
+                .Tap { code } => {
+                    if cp_name_to_evdev(code) is .Some(ev) {
+                        exec.send_key_tap(ev)?
+                    }
+                }
+                .Release { code } => {
+                    if cp_name_to_evdev(code) is .Some(ev) {
+                        exec.send_key_up(ev)?
+                        let kept: Vec<u16> = []
+                        for h in held_down {
+                            if h != ev { kept.push(h) }
+                        }
+                        held_down = move kept
+                    }
+                }
+                .Media { code } => {
+                    if cp_name_to_evdev(code) is .Some(ev) {
+                        exec.send_key_tap(ev)?
+                    }
+                }
+                .Delay { ms } => {
+                    let clamped = if ms > 5000u32 { 5000u64 } else { ms.to_u64() }
+                    exec.sleep_ms(clamped)
+                }
+                .Mouse { data } => {
+                    if data.buttons is .Some(b) {
+                        let up = std.text.upper(b)
+                        let mask = if up.contains("RIGHT") { 0xC1u8 }
+                            else if up.contains("MIDDLE") { 0xC2u8 }
+                            else if up.contains("BTN4") || up.contains("BACK") || up.contains("SIDE") { 0xC3u8 }
+                            else if up.contains("BTN5") || up.contains("FORWARD") || up.contains("EXTRA") { 0xC4u8 }
+                            else { 0xC0u8 }
+                        exec.send_mouse_click(mask)?
+                    }
+                    let dx = data.x ?? 0
+                    let dy = data.y ?? 0
+                    if dx != 0 || dy != 0 {
+                        exec.send_mouse_move(dx, dy)?
+                    }
+                    if data.wheel is .Some(w) {
+                        if w != 0 {
+                            exec.send_mouse_wheel(w)?
+                        }
+                    }
+                }
+                .Raw { .. } => {}
+            }
+            Option<GestureExecError>.None
+        } catch {
+            err => Option<GestureExecError>.Some(move err)
+        }
+        if step_err is .Some(err) {
+            failed = .Some(move err)
+            break
+        }
+    }
+
+    // Guarantee held keys are always released even if a later step fails.
+    let i = held_down.len()
+    while i > 0 {
+        i -= 1
+        let ev = held_down[i]
+        let _ = try { exec.send_key_up(ev)? } catch { _ => {} }
+    }
+
+    if failed is .Some(err) {
+        fail err
+    }
+}

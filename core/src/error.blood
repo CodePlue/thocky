@@ -1,0 +1,201 @@
+namespace thocky_core
+
+/// Typed errors for runtime configuration decoding.
+@derive(Eq)
+pub enum ConfigError {
+    InvalidInteger { pub key: str, pub raw: str }
+    OutOfRange { pub key: str, pub value: u64, pub min: u64, pub max: u64 }
+    EmptyValue { pub key: str }
+}
+
+pub fn ConfigError.describe(e: ConfigError) -> str {
+    match e {
+        .InvalidInteger { key, raw } => "Config.$key: invalid integer value `$raw`"
+        .OutOfRange { key, value, min, max } => "Config.$key: value $value out of valid range $min..=$max"
+        .EmptyValue { key } => "Config.$key: expected non-empty value"
+    }
+}
+
+/// Typed errors for workspace model decoding, validation, and persistence.
+pub enum WorkspaceError {
+    InvalidTappingTerm { pub value: u16, pub min: u16, pub max: u16 }
+    InvalidJson { pub operation: str, pub message: str }
+    MissingField { pub operation: str, pub field: str }
+    EmptyLayers { pub operation: str }
+    Io { pub operation: str, pub path: str, pub message: str }
+}
+
+pub fn WorkspaceError.describe(e: WorkspaceError) -> str {
+    match e {
+        .InvalidTappingTerm { value, min, max } => "tapping term ${value}ms outside valid range $min..=${max}ms"
+        .InvalidJson { operation, message } => "$operation: invalid JSON ($message)"
+        .MissingField { operation, field } => "$operation: missing required field `$field`"
+        .EmptyLayers { operation } => "$operation: `layers` array must not be empty"
+        .Io { operation, path, message } => "$operation ($path): $message"
+    }
+}
+
+/// Typed errors for low-level native device I/O (Linux `/dev/uinput`/evdev, Windows `SendInput`).
+pub enum DeviceIoError {
+    UnsupportedPlatform { pub operation: str }
+    Io { pub operation: str, pub path: str, pub errno_code: i32, pub message: str }
+}
+
+pub fn DeviceIoError.describe(e: DeviceIoError) -> str {
+    match e {
+        .UnsupportedPlatform { operation } => "$operation: native virtual input is only supported on Linux and Windows"
+        .Io { operation, path, message, .. } => "$operation on $path: $message"
+    }
+}
+
+/// Typed errors for QMK/VIA and Vial Raw HID protocol boundaries.
+pub enum ViaError {
+    Verification { pub reason: str }
+    InvalidHidrawPath { pub path: str }
+    PacketTooLarge { pub max_bytes: u64, pub actual_bytes: u64 }
+    Timeout { pub operation: str, pub path: str, pub cmd: u8 }
+    Io { pub operation: str, pub path: str, pub errno_code: i32, pub message: str }
+    TapDanceRejected { pub slot: u8, pub status: u8 }
+    UnsupportedPlatform { pub operation: str }
+}
+
+pub fn ViaError.is_transient(e: ViaError) -> bool {
+    match e {
+        .Timeout { .. } => true
+        .Io { errno_code, .. } => {
+            if std.os.windows() {
+                errno_code == 1460 // ERROR_TIMEOUT
+            } else {
+                errno_code == std.os.EINTR
+                    || errno_code == std.os.EAGAIN
+                    || errno_code == 110 // ETIMEDOUT on Linux
+            }
+        }
+        _ => false
+    }
+}
+
+pub fn ViaError.is_disconnect(e: ViaError) -> bool {
+    match e {
+        .Io { errno_code, .. } => {
+            if std.os.windows() {
+                errno_code == 1167 // ERROR_DEVICE_NOT_CONNECTED
+                    || errno_code == 31  // ERROR_GEN_FAILURE
+                    || errno_code == 2   // ERROR_FILE_NOT_FOUND
+                    || errno_code == 5   // ERROR_ACCESS_DENIED
+                    || errno_code == 6   // ERROR_INVALID_HANDLE
+                    || errno_code == 21  // ERROR_NOT_READY
+                    || errno_code == 22  // ERROR_BAD_COMMAND
+                    || errno_code == 995 // ERROR_OPERATION_ABORTED
+                    || errno_code == std.os.ENOENT
+            } else {
+                errno_code == std.os.ENOENT
+                    || errno_code == std.os.EACCES
+                    || errno_code == std.os.EPIPE
+                    || errno_code == std.os.EIO
+                    || errno_code == 19  // ENODEV
+                    || errno_code == 6   // ENXIO
+                    || errno_code == 104 // ECONNRESET
+                    || errno_code == 9   // EBADF
+            }
+        }
+        _ => false
+    }
+}
+
+pub fn ViaError.describe(e: ViaError) -> str {
+    match e {
+        .Verification { reason } => reason.clone()
+        .InvalidHidrawPath { path } => "Invalid HID device path: `$path`"
+        .PacketTooLarge { max_bytes, actual_bytes } => "VIA packet size $actual_bytes exceeds maximum $max_bytes bytes"
+        .Timeout { operation, path, cmd } => "$operation: timed out waiting for VIA response 0x${hex_u8(cmd)} on $path"
+        .Io { operation, path, message, .. } => "$operation on $path: $message"
+        .TapDanceRejected { slot, status } => "Vial tap_dance_get($slot) returned status $status"
+        .UnsupportedPlatform { operation } => "$operation: native VIA Raw HID is only supported on Linux and Windows"
+    }
+}
+
+/// Typed errors for host-side gesture execution (Linux `/dev/uinput` / `ydotool`, Windows `SendInput`).
+pub enum GestureExecError {
+    SpawnFailed { pub command: str, pub message: str }
+    NonZeroExit { pub command: str, pub status: str, pub stderr: str }
+    Executor { pub operation: str, pub message: str }
+}
+
+pub fn GestureExecError.describe(e: GestureExecError) -> str {
+    match e {
+        .SpawnFailed { command, message } => "Failed to run $command: $message"
+        .NonZeroExit { command, status, stderr } => "$command exited $status: $stderr"
+        .Executor { operation, message } => "$operation: $message"
+    }
+}
+
+/// Format a byte as 2 uppercase hex digits.
+pub fn hex_u8(v: u8) -> str {
+    let digits = b"0123456789ABCDEF"
+    let b = std.bytes.Bytes.with_capacity(2)
+    b.push_byte(digits[(v >> 4).to_u64()])
+    b.push_byte(digits[(v & 0x0Fu8).to_u64()])
+    try { b.to_str()? } catch { std.Malformed { .. } => "00" }
+}
+
+/// Format a u16 as 4 uppercase hex digits.
+pub fn hex_u16(v: u16) -> str {
+    let hi = ((v >> 8) & 0xFFu16).to_u8()
+    let lo = (v & 0xFFu16).to_u8()
+    "${hex_u8(hi)}${hex_u8(lo)}"
+}
+
+/// Format a u16 as minimal uppercase hex (like Rust `{:X}`).
+pub fn hex_u16_short(v: u16) -> str {
+    if v == 0u16 {
+        return "0"
+    }
+    let digits = b"0123456789ABCDEF"
+    let tmp = std.bytes.Bytes.with_capacity(4)
+    let cur = v
+    while cur > 0u16 {
+        tmp.push_byte(digits[(cur & 0x0Fu16).to_u64()])
+        cur = cur >> 4
+    }
+    let out = std.bytes.Bytes.with_capacity(tmp.len())
+    let raw = tmp.view_of()
+    let i = raw.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(raw[i])
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "0" }
+}
+
+/// Format a u16 as 4 lowercase hex digits.
+pub fn hex_u16_lower(v: u16) -> str {
+    std.text.lower(hex_u16(v))
+}
+
+/// Human-readable message for a native OS error code (Linux errno or Windows GetLastError).
+pub fn errno_message(code: i32) -> str {
+    if std.os.windows() {
+        if code == 2 { "Device or file not found" }
+        else if code == 5 { "Access denied" }
+        else if code == 6 { "Invalid handle" }
+        else if code == 21 { "Device is not ready" }
+        else if code == 31 { "Device stopped responding" }
+        else if code == 87 { "Invalid parameter" }
+        else if code == 995 { "I/O operation aborted" }
+        else if code == 1167 { "USB device disconnected" }
+        else if code == 1460 { "Operation timed out" }
+        else { "Win32 error $code" }
+    } else {
+        if code == std.os.ENOENT { "No such file or directory" }
+        else if code == std.os.EACCES { "Permission denied" }
+        else if code == std.os.EAGAIN { "Resource temporarily unavailable" }
+        else if code == std.os.EINTR { "Interrupted system call" }
+        else if code == std.os.EIO { "Input/output error" }
+        else if code == std.os.EPIPE { "Broken pipe" }
+        else if code == 19 { "No such device" }
+        else if code == 6 { "No such device or address" }
+        else if code == 110 { "Connection timed out" }
+        else { "OS error $code" }
+    }
+}

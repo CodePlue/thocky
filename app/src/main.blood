@@ -1,0 +1,196 @@
+namespace thocky_app
+
+priv fn out_line(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out("$s\n")? } catch { std.sys.IoError { .. } => {} }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, thocky_core.PlatformNative, ui.WindowHost } {
+        let args = std.os.args()
+        let (config, config_err) = thocky_core.AppConfig.from_env_or_default()
+        let logger = thocky_core.DiagnosticLogger.from_config(config)
+        if config_err is .Some(err) {
+            logger.log("config warning (${err.describe()}) — using defaults")
+        }
+
+        // Parse CLI modes (`--daemon`, `--install`, `--uninstall`, `--install-udev`, `--check-update`, `--update`, `--version`)
+        let daemon_mode = false
+        let install_udev = false
+        let install_mode = false
+        let uninstall_mode = false
+        let check_update_mode = false
+        let apply_update_mode = false
+        let version_mode = false
+        let scene_name: Option<str> = .None
+        let ai: u64 = 0
+        while ai < args.len() {
+            let arg = args[ai]
+            if arg == "--daemon" {
+                daemon_mode = true
+            } else if arg == "--install-udev" {
+                install_udev = true
+            } else if arg == "--install" {
+                install_mode = true
+            } else if arg == "--uninstall" {
+                uninstall_mode = true
+            } else if arg == "--check-update" {
+                check_update_mode = true
+            } else if arg == "--update" {
+                apply_update_mode = true
+            } else if arg == "--version" || arg == "-v" {
+                version_mode = true
+            } else if arg == "--scene" && ai + 1 < args.len() {
+                scene_name = .Some(args[ai + 1].clone())
+            }
+            ai += 1
+        }
+
+        if version_mode {
+            out_line("${thocky_core.APP_NAME} v${thocky_core.APP_VERSION}")
+            return 0u8
+        }
+        if install_udev {
+            return match thocky_core.install_udev_rules_as_root() {
+                .Ok(msg) => {
+                    out_line(msg)
+                    0u8
+                }
+                .Err(msg) => {
+                    out_line(msg)
+                    1u8
+                }
+            }
+        }
+        if install_mode {
+            return match thocky_core.install_app() {
+                .Ok(msg) => {
+                    out_line(msg)
+                    0u8
+                }
+                .Err(msg) => {
+                    out_line(msg)
+                    1u8
+                }
+            }
+        }
+        if uninstall_mode {
+            return match thocky_core.uninstall_app() {
+                .Ok(msg) => {
+                    out_line(msg)
+                    0u8
+                }
+                .Err(msg) => {
+                    out_line(msg)
+                    1u8
+                }
+            }
+        }
+        if check_update_mode {
+            return match thocky_core.check_for_update(thocky_core.APP_VERSION) {
+                .UpToDate { current } => {
+                    out_line("Thocky v$current is up to date.")
+                    0u8
+                }
+                .Available { release } => {
+                    out_line("Update available: ${release.tag_name} (${release.html_url})")
+                    0u8
+                }
+                .Failed { reason } => {
+                    out_line("Update check failed: $reason")
+                    1u8
+                }
+            }
+        }
+        if apply_update_mode {
+            return match thocky_core.check_for_update(thocky_core.APP_VERSION) {
+                .UpToDate { current } => {
+                    out_line("Thocky v$current is already up to date.")
+                    0u8
+                }
+                .Available { release } => match thocky_core.download_and_apply_update(release, config.cache_dir, false) {
+                    .Ok(msg) => {
+                        out_line(msg)
+                        0u8
+                    }
+                    .Err(err) => {
+                        out_line(err)
+                        1u8
+                    }
+                }
+                .Failed { reason } => {
+                    out_line("Update check failed: $reason")
+                    1u8
+                }
+            }
+        }
+        if daemon_mode {
+            thocky_core.run_daemon(config, logger)
+            return 0u8
+        }
+
+        // Clean up any leftover `.old` executable from a previous in-place Windows update.
+        thocky_core.PlatformNative.cleanup_old_binary()
+
+        // On Windows, detach an auto-created dedicated console window so Explorer/Start Menu
+        // launches don't leave a blank terminal window behind the native GUI.
+        if std.os.windows() {
+            thocky_core.PlatformNative.detach_console_if_owned()
+        }
+
+        if scene_name.is_none() {
+            thocky_core.ensure_desktop_integration()
+        }
+
+        logger.init()
+        let pid_path = config.gui_pid_path.clone()
+        thocky_core.write_gui_pid(pid_path)
+        defer thocky_core.remove_gui_pid(pid_path)
+
+        // If the background gesture daemon is currently running on Windows, give it one poll
+        // cycle to observe the GUI PID file and release the HID handle before we connect.
+        if scene_name.is_none() && std.os.windows() && thocky_core.PlatformNative.daemon_is_running() == 1 {
+            std.sys.Clock.sleep(std.time.millis(200))
+        }
+
+        let is_scene = scene_name.is_some()
+        let state = AppState.with_runtime(config, logger, is_scene)
+        defer state.shutdown()
+        if scene_name is .Some(sn) {
+            state.apply_scene(sn)
+        }
+
+        let runner = ui.app.Runner.open<u64, Msg>()
+        defer runner.close()
+
+        let spec = ui.app.WindowSpec {
+            kind: ui.app.WindowKind.Standard {
+                initial_size: ui.app.Size.new(1180.0, 820.0)
+                min: .Some(ui.app.Size.new(700.0, 580.0))
+            }
+            theme: .Dark
+        }
+
+        while runner.next(
+            mut state,
+            { s, mut sh =>
+                sh.window_with(1u64, "Thocky — Native VIA & Vial Studio", spec)
+                sh.on_change { info => Msg.WindowResized { w: info.w, h: info.h } }
+                sh.every("hw_tick", std.time.millis(s.desired_poll_ms()), Msg.Tick)
+            },
+            { _win, s, mut v => draw(s, mut v) },
+            { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) },
+        ) {
+            if state.should_exit_for_update {
+                break
+            }
+            if state.pending_clipboard is .Some(clip_text) {
+                let h = runner.window_handle(1u64)
+                if h != 0 {
+                    let _ = ui.WindowHost.clipboard_write(h, clip_text)
+                }
+                state.pending_clipboard = .None
+            }
+        }
+        0u8
+    }
+}

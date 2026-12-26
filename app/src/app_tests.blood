@@ -1,0 +1,547 @@
+namespace thocky_app
+
+priv fn make_plain_via_info() -> thocky_core.ViaProbeInfo {
+    thocky_core.ViaProbeInfo {
+        path: "/dev/hidraw0"
+        product_name: "VIA Pad"
+        protocol_version: 12u16
+        layer_count: 4
+        macro_count: 16
+        macro_buffer_size: 256
+        vial_protocol: .None
+        tap_dance_count: 0u8
+    }
+}
+
+priv fn make_vial_info(td_count: u8) -> thocky_core.ViaProbeInfo {
+    thocky_core.ViaProbeInfo {
+        path: "/dev/hidraw0"
+        product_name: "Vial Pad"
+        protocol_version: 12u16
+        layer_count: 4
+        macro_count: 16
+        macro_buffer_size: 256
+        vial_protocol: .Some(6u32)
+        tap_dance_count: td_count
+    }
+}
+
+test "undo clear is scoped to the original key" {
+    let s = AppState.default()
+    s.select_target(.Key { index: 3 })
+    let before = s.workspace.selected_entry_cloned()
+    s.clear_entire_key()
+    s.select_target(.Key { index: 4 })
+    assert !s.can_undo_binding()
+    s.select_target(.Key { index: 3 })
+    s.undo_last_binding()
+    assert s.workspace.selected_entry_cloned() == before
+}
+
+test "undo is blocked if vial td slot was reassigned" {
+    let s = AppState.default()
+    s.connection = .Via { info: make_vial_info(4u8) }
+    s.select_target(.Key { index: 0 })
+    let e0 = s.workspace.selected_entry_cloned()
+    e0.td_slot = .Some(0u8)
+    e0.double_tap = .Some(thocky_core.GestureAction.new("B", 0x0005u16, []))
+    s.workspace.set_selected_entry(move e0)
+
+    s.clear_entire_key()
+    assert s.can_undo_binding()
+
+    // Another key claims slot 0 -> undo on Key 0 must refuse to collide
+    let e1 = s.workspace.layers[0].keys[1].clone()
+    e1.td_slot = .Some(0u8)
+    s.workspace.set_entry_at(0, .Key { index: 1 }, move e1)
+
+    s.select_target(.Key { index: 0 })
+    assert !s.can_undo_binding()
+}
+
+test "failed hardware write rolls back local binding" {
+    let s = AppState.default()
+    s.connection = .Via { info: make_plain_via_info() }
+    s.select_target(.Key { index: 0 })
+    let orig = s.workspace.selected_entry_cloned()
+    s.apply_action_to_active_gesture(thocky_core.GestureAction.new("Copy", 0x0106u16, []))
+    assert s.save_status == .Saving
+    assert s.workspace.selected_entry_cloned().tap.qmk_code == 0x0106u16
+
+    let cmds = ui.Cmds.new<Msg>()
+    s.apply_hardware_event(
+        thocky_core.HardwareEvent.WriteFailed {
+            layer_idx: 0
+            target: .Key { index: 0 }
+            message: "Write failed"
+        },
+        mut cmds,
+    )
+    assert s.workspace.selected_entry_cloned() == orig
+    assert s.save_status is .Failed { .. }
+}
+
+test "clearing tap on keep tap prompts instead of writing blank" {
+    let s = AppState.default()
+    s.connection = .Via { info: make_plain_via_info() }
+    s.select_target(.Key { index: 0 })
+    let e = s.workspace.selected_entry_cloned()
+    e.double_tap = .Some(thocky_core.GestureAction.new("Cut", 0x011Bu16, []))
+    e.app_mode = .Some(.KeepTap)
+    s.workspace.set_selected_entry(move e)
+
+    s.select_gesture(.Tap)
+    s.clear_active_gesture()
+    assert s.pending_binding.is_some()
+    match s.pending_binding {
+        .Some(cand) => {
+            assert cand.tap.is_empty()
+            assert cand.app_mode.is_none()
+        }
+        .None => assert false
+    }
+}
+
+test "press to record captures shortcut chord" {
+    let s = AppState.default()
+    s.select_target(.Key { index: 5 })
+    s.recording_key = true
+
+    let cmds = ui.Cmds.new<Msg>()
+    let mods = ui.Mods { ctrl: true, shift: true }
+    let m_ch: u32 = 'm'
+    s.handle_captured_key(ui.KeyIn.Char { ch: m_ch }, mods, mut cmds)
+    assert !s.recording_key
+    assert s.workspace.layers[0].keys[5].tap.qmk_code == 0x0310u16
+}
+
+test "macro mode adds and removes steps inline" {
+    let s = AppState.default()
+    let cmds = ui.Cmds.new<Msg>()
+    let _ = update_ui(mut s, Msg.SetActionMode { mode: .Macro }, mut cmds)
+    assert s.action_mode == .Macro
+
+    let before = s.active_macro_steps().len()
+    let _ = update_ui(mut s, Msg.AddMacroDelay, mut cmds)
+    assert s.active_macro_steps().len() == before + 1
+
+    let _ = update_ui(mut s, Msg.RemoveMacroStep { idx: before }, mut cmds)
+    assert s.active_macro_steps().len() == before
+}
+
+test "dock autohide toggles and survives json roundtrip" {
+    let s = AppState.default()
+    let cmds = ui.Cmds.new<Msg>()
+    assert !s.workspace.dock_auto_hide
+    assert s.dock_open
+
+    let _ = update_ui(mut s, Msg.ToggleDockAutoHide, mut cmds)
+    assert s.workspace.dock_auto_hide
+    assert !s.dock_open
+
+    let _ = update_ui(mut s, Msg.OpenDock, mut cmds)
+    assert s.dock_open
+
+    let _ = update_ui(mut s, Msg.PickKeyCode { code: 0x0106u16 }, mut cmds)
+    assert !s.dock_open
+    assert s.workspace.selected_entry_cloned().tap.qmk_code == 0x0106u16
+}
+
+test "app gesture dialog cancel and accept flow" {
+    let s = AppState.default()
+    s.apply_scene("app-gesture")
+    let before = s.workspace.selected_entry_cloned()
+    assert s.pending_binding.is_some()
+
+    let cmds = ui.Cmds.new<Msg>()
+    let _ = update_ui(mut s, Msg.CancelPendingBinding, mut cmds)
+    assert s.pending_binding.is_none()
+    assert s.workspace.selected_entry_cloned() == before
+
+    let _ = update_ui(mut s, Msg.PickKeyCode { code: 0x0119u16 }, mut cmds)
+    assert s.pending_binding.is_some()
+    let _ = update_ui(mut s, Msg.ChooseAppMode { mode: .KeepTap }, mut cmds)
+    assert s.workspace.selected_entry_cloned().app_mode == .Some(.KeepTap)
+}
+
+test "app only is explicit and removing extra gesture restores native key" {
+    provide { std.sys.Host, thocky_core.PlatformNative } {
+        let scan = thocky_core.HardwareScan.empty()
+        scan.via_hid_devices.push(thocky_core.ViaHidDevice {
+            path: "/dev/hidraw4"
+            name: "Adafruit MacroPad RP2040"
+            vid: 0x239Au16
+            pid: 0x0108u16
+            vendor: "Adafruit"
+            is_via_raw_hid: true
+            accessible: true
+        })
+        let ctrl = thocky_core.HardwareController.new(
+            thocky_core.AppConfig.default(),
+            thocky_core.DeviceDiscovery.Fake { scan: move scan },
+            thocky_core.ViaTransportFactory.FakeMock { template: thocky_core.MockVial.new(2, 5, 3, false) },
+            thocky_core.ActionExecutor.Recording { rec: thocky_core.RecordingExecutor.new() },
+            thocky_core.DiagnosticLogger.noop(),
+        )
+        let s = AppState.from_workspace(
+            thocky_core.WorkspaceState.default(),
+            .Some(move ctrl),
+            .None,
+            thocky_core.AppConfig.default(),
+            thocky_core.DiagnosticLogger.noop(),
+            "./install-udev.sh",
+        )
+        let cmds = ui.Cmds.new<Msg>()
+        s.queue_hw(thocky_core.HwCommand.ScanAndAutoConnect { notify_if_locked: false })
+        s.pump_hardware(1000, mut cmds)
+        assert s.connection.is_via_or_vial()
+
+        // Tap = A (0x0004 from MockVial), Hold = Ctrl (0x00E0) -> native MT 0x2104
+        s.select_target(.Key { index: 0 })
+        s.select_gesture(.Hold)
+        s.apply_action_to_active_gesture(thocky_core.GestureAction.new("Ctrl", 0x00E0u16, []))
+        s.pump_hardware(1050, mut cmds)
+        assert mock_keymap_at(s, 3) == 0x2104u16
+
+        // Adding Double Tap prompts for app mode; choosing AppOnly blanks onboard key
+        s.select_gesture(.DoubleTap)
+        s.apply_action_to_active_gesture(thocky_core.GestureAction.new("B", 0x0005u16, []))
+        assert s.pending_binding.is_some()
+        s.choose_app_mode(.AppOnly)
+        s.pump_hardware(1100, mut cmds)
+        assert mock_keymap_at(s, 3) == 0x0000u16
+
+        // Removing Double Tap restores native MT key 0x2104
+        s.clear_active_gesture()
+        s.pump_hardware(1150, mut cmds)
+        assert mock_keymap_at(s, 3) == 0x2104u16
+    }
+}
+
+priv fn mock_keymap_at(s: AppState, idx: u64) -> u16 {
+    match s.hw {
+        .Some(ctrl) => match ctrl.active_via {
+            .Some(client) => match client.transport {
+                .Mock { inner } => inner.keymap[idx]
+                _ => 0xFFFFu16
+            }
+            .None => 0xFFFFu16
+        }
+        .None => 0xFFFFu16
+    }
+}
+
+test "all 15 scenes render cleanly into ui view" {
+    let scenes: [str; 15] = [
+        "app-gesture", "picker", "picker-keyboard", "picker-media", "picker-more",
+        "dock-hidden", "pad", "default", "gestures", "settings",
+        "macro-edit", "recording", "vial-connected", "udev-locked", "devices",
+    ]
+    let rendered: u64 = 0
+    for name in scenes {
+        let s = AppState.default()
+        s.apply_scene(name)
+        let v = ui.View.new<Msg>(512, 1180.0, 820.0)
+        draw(s, mut v)
+        let compact_s = AppState.default()
+        compact_s.window_w = 700.0
+        compact_s.window_h = 580.0
+        compact_s.apply_scene(name)
+        let cv = ui.View.new<Msg>(512, 700.0, 580.0)
+        draw(compact_s, mut cv)
+        rendered += 1
+    }
+    assert rendered == 15
+}
+
+test "evdev events highlight matching keys when offline and ignore when via connected" {
+    let s = AppState.default()
+    s.select_target(.Key { index: 0 })
+    // Bind key 0 to A (0x0004)
+    s.apply_action_to_active_gesture(thocky_core.GestureAction.new("A", 0x0004u16, []))
+    let cmds = ui.Cmds.new<Msg>()
+
+    // Offline: evdev key press highlights key 0 and flashes USB rx
+    s.apply_hardware_event(
+        thocky_core.HardwareEvent.EvdevKey {
+            event: thocky_core.EvdevKeyEvent { pressed: true, key_name: "A", qmk_code: 0x0004u16 }
+        },
+        mut cmds,
+    )
+    assert s.pressed_keys.contains(0)
+    assert s.rx_flash_text == .Some("USB: A")
+
+    // Release clears highlight
+    s.apply_hardware_event(
+        thocky_core.HardwareEvent.EvdevKey {
+            event: thocky_core.EvdevKeyEvent { pressed: false, key_name: "A", qmk_code: 0x0004u16 }
+        },
+        mut cmds,
+    )
+    assert !s.pressed_keys.contains(0)
+
+    // Encoder press highlight via Mute (0x00A8 default encoder press)
+    s.apply_hardware_event(
+        thocky_core.HardwareEvent.EvdevKey {
+            event: thocky_core.EvdevKeyEvent { pressed: true, key_name: "MUTE", qmk_code: 0x00A8u16 }
+        },
+        mut cmds,
+    )
+    assert s.encoder_pressed
+    s.apply_hardware_event(
+        thocky_core.HardwareEvent.EvdevKey {
+            event: thocky_core.EvdevKeyEvent { pressed: false, key_name: "MUTE", qmk_code: 0x00A8u16 }
+        },
+        mut cmds,
+    )
+    assert !s.encoder_pressed
+
+    // VIA connected: evdev events are ignored (matrix polling is authoritative)
+    s.connection = .Via { info: make_plain_via_info() }
+    s.apply_hardware_event(
+        thocky_core.HardwareEvent.EvdevKey {
+            event: thocky_core.EvdevKeyEvent { pressed: true, key_name: "A", qmk_code: 0x0004u16 }
+        },
+        mut cmds,
+    )
+    assert !s.pressed_keys.contains(0)
+}
+
+test "press to record handles shifted punctuation symbols" {
+    let mods = ui.Mods { shift: true }
+    let bang: u32 = '!'
+    let act = ui_key_with_mods_to_action(ui.KeyIn.Char { ch: bang }, mods)
+    assert act.is_some()
+    match act {
+        .Some(a) => assert a.qmk_code == 0x021Eu16  // Shift + 1
+        .None => assert false
+    }
+}
+
+test "onboard bindings and app modes survive reconnect and clear on external remap" {
+    let s = AppState.default()
+    let cmds = ui.Cmds.new<Msg>()
+
+    // Simulate connecting to a plain VIA board with A (0x0004) on key 0 (row 1, col 0 -> flat idx 3)
+    let flat: Vec<u16> = [0u16, 0u16, 0u16, 0x0004u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+    let dump1 = thocky_core.ViaStateDump {
+        layers: [move flat]
+        encoders: [(0x00A9u16, 0x00AAu16)]
+        tap_dances: []
+        macro_buf: .None
+        macro_count: 16
+    }
+    s.apply_hardware_event(
+        thocky_core.HardwareEvent.ViaConnected {
+            info: make_plain_via_info()
+            dump: move dump1
+            notice: "Connected"
+        },
+        mut cmds,
+    )
+    assert s.workspace.layers[0].keys[0].tap.qmk_code == 0x0004u16
+
+    // Assign Tap = Copy (0x0106) and DoubleTap = Cut (0x011B) with KeepTap
+    s.select_target(.Key { index: 0 })
+    s.apply_action_to_active_gesture(thocky_core.GestureAction.new("Copy", 0x0106u16, []))
+    assert s.workspace.layers[0].keys[0].app_mode.is_none()
+
+    s.select_gesture(.DoubleTap)
+    s.apply_action_to_active_gesture(thocky_core.GestureAction.new("Cut", 0x011Bu16, []))
+    assert s.pending_binding.is_some()
+    s.choose_app_mode(.KeepTap)
+    assert s.workspace.layers[0].keys[0].app_mode == .Some(.KeepTap)
+
+    // Reconnect with matching onboard key (0x0106) -> KeepTap & DoubleTap must survive
+    let flat_copy: Vec<u16> = [0u16, 0u16, 0u16, 0x0106u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+    let dump2 = thocky_core.ViaStateDump {
+        layers: [flat_copy]
+        encoders: [(0x00A9u16, 0x00AAu16)]
+        tap_dances: []
+        macro_buf: .None
+        macro_count: 16
+    }
+    s.apply_hardware_event(
+        thocky_core.HardwareEvent.ViaStateReloaded {
+            dump: move dump2
+            notice: "Reloaded"
+        },
+        mut cmds,
+    )
+    let kept = s.workspace.layers[0].keys[0].clone()
+    assert kept.app_mode == .Some(.KeepTap)
+    assert kept.tap.qmk_code == 0x0106u16
+    assert kept.double_tap.is_some()
+
+    // External remap on board (0x0005 = B) -> clears stale app_mode and adopts board keycode
+    let flat_b: Vec<u16> = [0u16, 0u16, 0u16, 0x0005u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+    let dump3 = thocky_core.ViaStateDump {
+        layers: [flat_b]
+        encoders: [(0x00A9u16, 0x00AAu16)]
+        tap_dances: []
+        macro_buf: .None
+        macro_count: 16
+    }
+    s.apply_hardware_event(
+        thocky_core.HardwareEvent.ViaStateReloaded {
+            dump: move dump3
+            notice: "Reloaded"
+        },
+        mut cmds,
+    )
+    let remapped = s.workspace.layers[0].keys[0].clone()
+    assert remapped.app_mode.is_none()
+    assert remapped.tap.qmk_code == 0x0005u16
+    assert remapped.double_tap.is_none()
+}
+
+test "multi step undo redo and ctrl z shortcuts work cleanly" {
+    let s = AppState.default()
+    let cmds = ui.Cmds.new<Msg>()
+    s.select_target(.Key { index: 0 })
+    let k0 = s.workspace.selected_entry_cloned().tap.qmk_code
+
+    let _ = update_ui(mut s, Msg.PickKeyCode { code: 0x0004u16 }, mut cmds)
+    let _ = update_ui(mut s, Msg.PickKeyCode { code: 0x0005u16 }, mut cmds)
+    assert s.workspace.selected_entry_cloned().tap.qmk_code == 0x0005u16
+    assert s.can_undo_binding()
+    assert !s.can_redo_binding()
+
+    // Ctrl+Z undoes back to A (0x0004)
+    let z_ch: u32 = 'z'
+    s.handle_captured_key(ui.KeyIn.Char { ch: z_ch }, ui.Mods { ctrl: true }, mut cmds)
+    assert s.workspace.selected_entry_cloned().tap.qmk_code == 0x0004u16
+    assert s.can_redo_binding()
+
+    // Second Undo returns to original
+    let _ = update_ui(mut s, Msg.UndoBinding, mut cmds)
+    assert s.workspace.selected_entry_cloned().tap.qmk_code == k0
+
+    // Ctrl+Shift+Z redoes back to A (0x0004)
+    s.handle_captured_key(ui.KeyIn.Char { ch: z_ch }, ui.Mods { ctrl: true, shift: true }, mut cmds)
+    assert s.workspace.selected_entry_cloned().tap.qmk_code == 0x0004u16
+}
+
+test "copy paste swap keys and layer rename duplicate reorder" {
+    let s = AppState.default()
+    let cmds = ui.Cmds.new<Msg>()
+    s.select_target(.Key { index: 0 })
+    let _ = update_ui(mut s, Msg.PickKeyCode { code: 0x0004u16 }, mut cmds)
+    let _ = update_ui(mut s, Msg.CopySelectedKey, mut cmds)
+
+    s.select_target(.Key { index: 1 })
+    let _ = update_ui(mut s, Msg.PasteSelectedKey, mut cmds)
+    assert s.workspace.layers[0].keys[1].tap.qmk_code == 0x0004u16
+
+    // Swap key 1 (A) with key 2 (New Tab 0x0117)
+    let k2_code = s.workspace.layers[0].keys[2].tap.qmk_code
+    let _ = update_ui(mut s, Msg.ToggleSwapKey, mut cmds)
+    let _ = update_ui(mut s, Msg.SelectTarget { target: .Key { index: 2 } }, mut cmds)
+    assert s.workspace.layers[0].keys[1].tap.qmk_code == k2_code
+    assert s.workspace.layers[0].keys[2].tap.qmk_code == 0x0004u16
+
+    // Layer rename, duplicate, and reorder
+    let orig_layers = s.workspace.layers.len()
+    let _ = update_ui(mut s, Msg.SetLayerName { text: "Coding" }, mut cmds)
+    assert s.workspace.layers[0].name == "Coding"
+    let _ = update_ui(mut s, Msg.DuplicateLayer, mut cmds)
+    assert s.workspace.layers.len() == orig_layers + 1
+    assert s.workspace.layers[s.workspace.active_layer_idx].name == "Coding Copy"
+    let idx_before = s.workspace.active_layer_idx
+    let _ = update_ui(mut s, Msg.MoveLayer { delta: -1 }, mut cmds)
+    assert s.workspace.active_layer_idx == idx_before - 1
+}
+
+test "live hold duration meter and eeprom budget and vid pid auto layout" {
+    let s = AppState.default()
+    let cmds = ui.Cmds.new<Msg>()
+    s.select_target(.Key { index: 0 })
+
+    // Press at t=1000, release at t=1145 -> last_hold_ms == 145
+    s.apply_hardware_event_at(
+        thocky_core.HardwareEvent.MatrixChanged {
+            layout_id: "adafruit-macropad-3x4"
+            pressed: [(1, 0)]
+        },
+        1000,
+        mut cmds,
+    )
+    s.apply_hardware_event_at(
+        thocky_core.HardwareEvent.MatrixChanged {
+            layout_id: "adafruit-macropad-3x4"
+            pressed: []
+        },
+        1145,
+        mut cmds,
+    )
+    assert s.last_hold_ms == .Some(145)
+
+    // EEPROM budget returns used <= cap for defaults
+    let (used, cap) = s.macro_eeprom_usage()
+    assert used > 0 && used <= cap
+
+    // Connecting a Seeed XIAO board auto-switches layout
+    let xiao_info = thocky_core.ViaProbeInfo {
+        path: "/dev/hidraw2"
+        product_name: "Seeed XIAO RP2040"
+        vid: 0x2886u16
+        pid: 0x0042u16
+        protocol_version: 12u16
+        layer_count: 1
+        macro_count: 16
+        macro_buffer_size: 256
+        vial_protocol: .None
+        tap_dance_count: 0u8
+    }
+    let flat9: Vec<u16> = [0x0004u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+    let dump = thocky_core.ViaStateDump {
+        layers: [move flat9]
+        encoders: [(0x00A9u16, 0x00AAu16)]
+        tap_dances: []
+        macro_buf: .None
+        macro_count: 16
+    }
+    s.apply_hardware_event(
+        thocky_core.HardwareEvent.ViaConnected {
+            info: move xiao_info
+            dump: move dump
+            notice: "Connected XIAO"
+        },
+        mut cmds,
+    )
+    assert s.workspace.layout_id == "xiao-3x3"
+}
+
+test "native app delight features starter packs match press layer trap and toast undo" {
+    let s = AppState.default()
+    let cmds = ui.Cmds.new<Msg>()
+
+    // 1-click starter pack applies single-switch setup
+    let _ = update_ui(mut s, Msg.ApplyStarterPack { pack_id: "single-switch" }, mut cmds)
+    assert s.workspace.single_button_mode
+    assert s.workspace.layers[0].keys[0].tap.qmk_code == 0x0106u16
+
+    // Match last press auto-calibrates tapping term
+    s.last_hold_ms = .Some(180)
+    let _ = update_ui(mut s, Msg.MatchLastPress, mut cmds)
+    assert s.workspace.layers[0].keys[0].term_ms.as_u16() == 225u16
+
+    // Clearing key produces an inline-Undo toast
+    let _ = update_ui(mut s, Msg.ClearEntireKey, mut cmds)
+    assert !s.toasts.is_empty()
+    assert s.toasts[s.toasts.len() - 1].show_undo
+    assert s.can_undo_binding()
+    let _ = update_ui(mut s, Msg.UndoBinding, mut cmds)
+    assert s.workspace.layers[0].keys[0].tap.qmk_code == 0x0106u16
+
+    // Binding TO(1) when layer 1 has no escape key triggers layer_trap nudge and 1-click fix
+    s.select_layer(1)
+    let _ = update_ui(mut s, Msg.ApplyStarterPack { pack_id: "browser" }, mut cmds)
+    s.select_layer(0)
+    s.select_target(.Key { index: 11 })
+    let _ = update_ui(mut s, Msg.PickKeyCode { code: 0x5201u16 }, mut cmds)
+    assert s.layer_trap == .Some(1)
+    let _ = update_ui(mut s, Msg.AddLayerReturn { layer_idx: 1 }, mut cmds)
+    assert s.layer_trap.is_none()
+    assert thocky_core.find_layer_trap_target(s.workspace, 0x5201u16).is_none()
+}

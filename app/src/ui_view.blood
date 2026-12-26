@@ -1,0 +1,2454 @@
+namespace thocky_app
+
+// ── Hardware-Studio Dark Palette ────────────────────────────────────────
+
+priv struct Palette {
+    bg: ui.Color
+    surface: ui.Color
+    surface_alt: ui.Color
+    chassis: ui.Color
+    keycap: ui.Color
+    keycap_hover: ui.Color
+    mod_bg: ui.Color
+    border: ui.Color
+    border_strong: ui.Color
+    text: ui.Color
+    muted: ui.Color
+    accent: ui.Color
+    accent_dim: ui.Color
+    violet: ui.Color
+    emerald: ui.Color
+    amber: ui.Color
+    danger: ui.Color
+}
+
+priv fn palette() -> Palette {
+    Palette {
+        bg: ui.Color.from_rgb(0x10101Bu32, 1.0)
+        surface: ui.Color.from_rgb(0x1B1B2Eu32, 1.0)
+        surface_alt: ui.Color.from_rgb(0x27283Fu32, 1.0)
+        chassis: ui.Color.from_rgb(0x161628u32, 1.0)
+        keycap: ui.Color.from_rgb(0x2C2E49u32, 1.0)
+        keycap_hover: ui.Color.from_rgb(0x414267u32, 1.0)
+        mod_bg: ui.Color.srgb(29u8, 30u8, 48u8, 1.0)
+        border: ui.Color.srgb(148u8, 163u8, 184u8, 0.15)
+        border_strong: ui.Color.srgb(148u8, 163u8, 184u8, 0.28)
+        text: ui.Color.from_rgb(0xF7F6FFu32, 1.0)
+        muted: ui.Color.from_rgb(0xBCBFD9u32, 1.0)
+        accent: ui.Color.from_rgb(0xBBA6FFu32, 1.0)
+        accent_dim: ui.Color.srgb(183u8, 157u8, 255u8, 0.14)
+        violet: ui.Color.from_rgb(0xFF96C6u32, 1.0)
+        emerald: ui.Color.from_rgb(0x62E6C0u32, 1.0)
+        amber: ui.Color.from_rgb(0xFFCA79u32, 1.0)
+        danger: ui.Color.from_rgb(0xFF788Fu32, 1.0)
+    }
+}
+
+priv fn txt_style(mut v: ui.View<Msg>, size: f32, face: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(color)
+        font: ui.Font.sized(size, face)
+    })
+}
+
+priv fn pill_btn_style(
+    mut v: ui.View<Msg>,
+    bg: ui.Color,
+    hover_bg: ui.Color,
+    border: ui.Color,
+    hover_border: ui.Color,
+    fg: ui.Color,
+    size: f32,
+    face: u8,
+    radius: f32,
+) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hover_bg)
+        border: .Some(border)
+        hover_border: .Some(hover_border)
+        border_w: 1.0
+        color: .Some(fg)
+        font: ui.Font.aligned(size, face, .Center)
+        radius
+        pad: ui.Insets.xy(12.0, 6.0)
+    })
+}
+
+priv fn action_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    contrast: bool,
+    disabled: bool,
+    h: f32,
+    c: Palette,
+    move msg: Msg,
+) {
+    let bg = if contrast { c.accent } else { c.surface_alt }
+    let fg = if contrast { c.bg } else { if disabled { c.muted } else { c.text } }
+    let border = if contrast { c.accent } else { c.border_strong }
+    let st = v.style(ui.Style {
+        bg: .Some(if disabled { bg.with_alpha(0.45) } else { bg })
+        hover_bg: .Some(if disabled { bg.with_alpha(0.45) } else if contrast { c.accent.with_alpha(0.9) } else { c.keycap_hover })
+        border: .Some(border)
+        hover_border: .Some(if disabled { border } else { c.accent })
+        border_w: 1.0
+        color: .Some(fg)
+        font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center)
+        radius: 9.0
+        pad: ui.Insets.xy(12.0, 6.0)
+    })
+    let click_msg = if disabled { Msg.Noop } else { move msg }
+    v.button_box(key, label, .Hug, .Fixed { pt: h }, st, move click_msg)
+}
+
+priv fn ghost_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    muted: bool,
+    h: f32,
+    c: Palette,
+    move msg: Msg,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(c.surface_alt)
+        border: .Some(c.border)
+        hover_border: .Some(c.accent)
+        border_w: 1.0
+        color: .Some(if muted { c.muted } else { c.text })
+        font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center)
+        radius: 9.0
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: h }, st, move msg)
+}
+
+priv fn truncate_chars(s: str, max_chars: u64) -> str {
+    let count: u64 = 0
+    let pos: u64 = 0
+    let cut_pos: u64 = 0
+    while pos < s.len() {
+        let d = std.text.decode_char(s, pos)
+        pos += d.len
+        count += 1
+        if count == max_chars - 1 && max_chars > 1 {
+            cut_pos = pos
+        }
+    }
+    if count <= max_chars {
+        s.clone()
+    } else if max_chars <= 1 {
+        "…"
+    } else {
+        "${s[0..cut_pos]}…"
+    }
+}
+
+// ── Root View ───────────────────────────────────────────────────────────
+
+pub fn draw(s: AppState, mut v: ui.View<Msg>) {
+    let c = palette()
+    let width = s.window_w
+    let height = s.window_h
+    let compact = width < 960.0 || height < 660.0
+
+    let root_st = v.style(ui.Style { bg: .Some(c.bg) })
+    v.stack("mf-root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        // Global keyboard listener for Press-to-Record, Macro recording, and Escape dialog close
+        v.on_input { move ev =>
+            match ev.kind {
+                .Key { key, .. } => ui.Reply.Send(Msg.CapturedKey { key, mods: ev.mods })
+                _ => ui.Reply.Pass
+            }
+        }
+
+        // Base column: topbar + zero-terminal unlock banner + layer-trap nudge + workspace
+        v.col("mf-page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            draw_topbar(s, mut v, c, width)
+            draw_udev_banner(s, mut v, c)
+            draw_layer_trap_banner(s, mut v, c)
+
+            let ws_box = ui.Box {
+                w: .Fill
+                h: .Fill
+                gap: 12.0
+                pad: ui.Insets.xy(14.0, 12.0)
+            }
+            v.col("mf-workspace", ws_box) { mut v =>
+                if compact {
+                    v.scroll("compact-scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+                        if !s.workspace.single_button_mode {
+                            draw_pad_panel(s, mut v, c, true)
+                        }
+                        if s.supports_gesture(.DoubleTap) {
+                            draw_gesture_tabs(s, mut v, c)
+                        }
+                        draw_compact_editor(s, mut v, c)
+                        if s.action_mode == .Key {
+                            draw_picker_dock(s, mut v, c, width, true)
+                        }
+                    }
+                } else {
+                    let dock_open = !s.workspace.dock_auto_hide || s.dock_open
+                    let dock_h: f32 = match s.dock_tab {
+                        .Keyboard => 324.0
+                        .Shortcuts => 224.0
+                        .Media => 196.0
+                        .PadMacros => 240.0
+                    }
+
+                    if s.workspace.single_button_mode {
+                        let card_w = if width - 28.0 < 820.0 { width - 28.0 } else { 820.0 }
+                        v.scroll("upper-single-scroll", ui.Box {
+                            w: .Fill
+                            h: .Fill
+                        }) { mut v =>
+                            v.row("upper-single-row", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                v.spacer("us-l", .Fill, .Fixed { pt: 0.0 })
+                                v.col("upper-single-cap", ui.Box { w: .Fixed { pt: card_w }, h: .Hug }) { mut v =>
+                                    draw_editor_panel(s, mut v, c, false)
+                                }
+                                v.spacer("us-r", .Fill, .Fixed { pt: 0.0 })
+                            }
+                        }
+                    } else {
+                        v.row("upper-split", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+                            draw_pad_panel(s, mut v, c, false)
+                            v.scroll("upper-editor-scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                                draw_editor_panel(s, mut v, c, false)
+                            }
+                        }
+                    }
+
+                    if dock_open {
+                        v.col("picker-dock-shell", ui.Box {
+                            w: .Fill
+                            h: .Fixed { pt: dock_h }
+                        }) { mut v =>
+                            draw_picker_dock(s, mut v, c, width, false)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Modal dialogs (overlaid cleanly on top of workspace)
+        if s.pending_binding is .Some(candidate) {
+            draw_app_gesture_dialog(candidate, mut v, c)
+        } else if s.packs_modal_open {
+            draw_packs_dialog(mut v, c)
+        } else if s.devices_modal_open {
+            draw_devices_dialog(s, mut v, c)
+        } else if s.settings_open {
+            draw_settings_dialog(s, mut v, c)
+        }
+
+        // Toast notifications overlay
+        if !s.toasts.is_empty() && s.pending_binding.is_none() {
+            draw_toasts(s, mut v, c)
+        }
+    }
+}
+
+// ── Top Bar ─────────────────────────────────────────────────────────────
+
+priv fn draw_topbar(s: AppState, mut v: ui.View<Msg>, c: Palette, width: f32) {
+    let compact = width < 960.0
+    let tight = width < 780.0
+
+    let bar_st = v.style(ui.Style {
+        bg: .Some(c.surface)
+        border: .Some(c.border)
+        border_w: 1.0
+    })
+
+    v.row("topbar", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: 56.0 }
+        gap: 8.0
+        align: .Center
+        pad: ui.Insets.xy(14.0, 0.0)
+        style: bar_st
+    }) { mut v =>
+        // Brand icon (sculpted obsidian keycap + glowing coral-amber MX stem)
+        let brand_st = v.style(ui.Style {
+            bg: .Some(c.chassis)
+            border: .Some(c.border_strong)
+            border_w: 1.5
+            radius: 8.0
+        })
+        v.col("brand-icon", ui.Box {
+            w: .Fixed { pt: 30.0 }
+            h: .Fixed { pt: 30.0 }
+            align: .Center
+            justify: .Center
+            style: brand_st
+        }) { mut v =>
+            let ring_st = v.style(ui.Style {
+                bg: .Some(ui.Color.srgb(255u8, 107u8, 74u8, 0.16))
+                border: .Some(ui.Color.srgb(255u8, 107u8, 74u8, 0.92))
+                border_w: 1.5
+                radius: 7.0
+            })
+            v.col("brand-ring", ui.Box {
+                w: .Fixed { pt: 14.0 }
+                h: .Fixed { pt: 14.0 }
+                align: .Center
+                justify: .Center
+                style: ring_st
+            }) { mut v =>
+                let stem_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.srgb(255u8, 154u8, 60u8, 1.0))
+                    radius: 2.0
+                })
+                v.rect("brand-stem", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 }, style: stem_st })
+            }
+        }
+
+        if !compact {
+            let brand_t = txt_style(mut v, 16.5, ui.FACE_BOLD, c.text)
+            v.text("brand-title", "Thocky", brand_t)
+        }
+
+        // Connection status pill
+        let (led_col, conn_text) = match s.connection {
+            .Via { info } if info.is_vial() => (c.emerald, "Vial")
+            .Via { .. } => (c.emerald, "Ready")
+            .Offline if s.reconnecting => (c.amber, "Retry…")
+            .Offline => (c.amber, "Offline")
+        }
+        let pill_st = v.style(ui.Style {
+            bg: .Some(c.surface_alt)
+            hover_bg: .Some(c.keycap_hover)
+            border: .Some(c.border_strong)
+            hover_border: .Some(c.accent)
+            border_w: 1.0
+            radius: 19.0
+            pad: ui.Insets.xy(10.0, 0.0)
+        })
+        v.row("btn-devices", ui.Box {
+            w: .Hug
+            h: .Fixed { pt: 38.0 }
+            gap: 6.0
+            align: .Center
+            style: pill_st
+        }) { mut v =>
+            v.on_click(Msg.OpenDevices)
+            let dot_st = v.style(ui.Style { bg: .Some(led_col), radius: 4.0 })
+            v.rect("conn-led", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot_st })
+            let ct = txt_style(mut v, 12.5, ui.FACE_SEMIBOLD, c.text)
+            v.text("conn-lbl", conn_text, ct)
+        }
+
+        // Layer selector + inline rename / duplicate / reorder tools
+        if s.renaming_layer {
+            let lfld_st = v.style(ui.Style {
+                bg: .Some(c.chassis)
+                border: .Some(c.accent)
+                border_w: 1.0
+                color: .Some(c.text)
+                radius: 8.0
+                pad: ui.Insets.xy(10.0, 6.0)
+            })
+            v.field(
+                "input-layer-name",
+                "Layer name",
+                s.layer_name_text,
+                ui.FieldSpec { w: .Fixed { pt: 160.0 }, h: .Fixed { pt: 36.0 }, style: lfld_st },
+            ) { move text => Msg.SetLayerName { text: move text } }
+            action_btn(mut v, "btn-layer-rename-done", "Done", true, false, 36.0, c, Msg.ToggleRenameLayer)
+        } else {
+            let max_chars: u64 = if tight { 6 } else { 14 }
+            let layer_names: Vec<str> = []
+            let li: u64 = 0
+            for layer in s.workspace.layers {
+                let short = truncate_chars(layer.name, max_chars)
+                layer_names.push(if tight { "L$li $short" } else { "L$li  $short" })
+                li += 1
+            }
+            ui.kit.select(
+                mut v,
+                "layer-select",
+                "Layer",
+                layer_names,
+                .Some(s.workspace.clamped_layer_idx()),
+                s.open_popup == .Some(.LayerSelect),
+                .Dark,
+                Msg.TogglePopup { id: .LayerSelect },
+            ) { idx => Msg.SelectLayer { idx } }
+
+            if !tight {
+                ghost_btn(mut v, "btn-rename-layer", "✎", true, 36.0, c, Msg.ToggleRenameLayer)
+            }
+        }
+
+        if !s.connection.is_via_or_vial() {
+            action_btn(mut v, "btn-add-layer", "+", false, false, 36.0, c, Msg.AddLayer)
+            if !compact {
+                ghost_btn(mut v, "btn-dup-layer", "⧉", true, 36.0, c, Msg.DuplicateLayer)
+                if s.workspace.layers.len() > 1 {
+                    ghost_btn(mut v, "btn-layer-up", "↑", true, 36.0, c, Msg.MoveLayer { delta: -1 })
+                    ghost_btn(mut v, "btn-layer-dn", "↓", true, 36.0, c, Msg.MoveLayer { delta: 1 })
+                }
+            }
+        }
+
+        v.spacer("topbar-grow", .Fill, .Fixed { pt: 1.0 })
+
+        // Compact active button chip
+        if compact {
+            let entry = s.workspace.selected_entry_cloned()
+            let (slot_short, is_pressed) = match s.workspace.selected_target {
+                .Key { index } => ("B${index + 1}", s.pressed_keys.contains(index))
+                .EncoderPress => ("Knob", s.encoder_pressed)
+                .EncoderCw => ("↻", false)
+                .EncoderCcw => ("↺", false)
+            }
+            let listening = s.awaiting_button_detect
+            let chip_border = if is_pressed { c.emerald } else if listening { c.amber } else { c.accent }
+            let chip_fill = if is_pressed {
+                ui.Color.srgb(34u8, 197u8, 94u8, 0.16)
+            } else if listening {
+                ui.Color.srgb(245u8, 158u8, 11u8, 0.10)
+            } else {
+                c.keycap_hover
+            }
+            let chip_title = if listening { "Press…" } else { truncate_chars(entry.display_label(), 10) }
+            let chip_st = v.style(ui.Style {
+                bg: .Some(chip_fill)
+                border: .Some(chip_border)
+                border_w: 1.5
+                radius: 9.0
+                pad: ui.Insets.xy(11.0, 0.0)
+            })
+            v.row("hero-single-button", ui.Box {
+                w: .Hug
+                h: .Fixed { pt: 38.0 }
+                gap: 7.0
+                align: .Center
+                style: chip_st
+            }) { mut v =>
+                v.on_click(Msg.StartButtonDetect)
+                let d_st = v.style(ui.Style { bg: .Some(chip_border), radius: 3.5 })
+                v.rect("chip-dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: d_st })
+                let st_slot = txt_style(mut v, 11.0, ui.FACE_MONO, if is_pressed { c.emerald } else { c.muted })
+                v.text("chip-slot", slot_short, st_slot)
+                let st_ttl = txt_style(mut v, 13.0, ui.FACE_BOLD, c.text)
+                v.text("chip-title", chip_title, st_ttl)
+            }
+        }
+
+        if !compact {
+            ghost_btn(mut v, "btn-packs", "✦ Packs", false, 36.0, c, Msg.OpenPacks)
+            ghost_btn(mut v, "btn-legend", "⎙ Legend", true, 36.0, c, Msg.SaveLegendSvg)
+        }
+
+        // Show Pad / Single Button toggle
+        let mode_lbl = if s.workspace.single_button_mode { "Show pad" } else { "Single key" }
+        let mode_st = pill_btn_style(
+            mut v,
+            if !s.workspace.single_button_mode { c.accent_dim } else { c.surface_alt },
+            c.keycap_hover,
+            if !s.workspace.single_button_mode { c.accent } else { c.border },
+            c.accent,
+            if !s.workspace.single_button_mode { c.accent } else { c.text },
+            12.5,
+            ui.FACE_SEMIBOLD,
+            9.0,
+        )
+        v.button_box("btn-toggle-single-mode", mode_lbl, .Hug, .Fixed { pt: 38.0 }, mode_st, Msg.ToggleSingleMode)
+
+        // One-click Download Update icon badge (shown automatically when a newer GitHub Release exists)
+        if s.available_update is .Some(rel) {
+            let upd_lbl = if s.update_in_progress {
+                "⬇ Updating…"
+            } else if compact {
+                "⬇"
+            } else {
+                "⬇ ${rel.tag_name}"
+            }
+            let upd_st = pill_btn_style(
+                mut v,
+                ui.Color.srgb(255u8, 107u8, 74u8, 0.20),
+                ui.Color.srgb(255u8, 107u8, 74u8, 0.34),
+                ui.Color.srgb(255u8, 107u8, 74u8, 0.90),
+                ui.Color.srgb(255u8, 154u8, 60u8, 1.0),
+                ui.Color.srgb(255u8, 232u8, 224u8, 1.0),
+                12.5,
+                ui.FACE_BOLD,
+                9.0,
+            )
+            let upd_msg = if s.update_in_progress { Msg.Noop } else { Msg.InstallUpdate }
+            v.button_box("btn-update-download", upd_lbl, .Hug, .Fixed { pt: 38.0 }, upd_st, move upd_msg)
+        }
+
+        // Settings button
+        let set_st = pill_btn_style(
+            mut v,
+            if s.settings_open { c.accent_dim } else { c.surface_alt },
+            c.keycap_hover,
+            if s.settings_open { c.accent } else { c.border },
+            c.accent,
+            c.text,
+            13.0,
+            ui.FACE_SEMIBOLD,
+            9.0,
+        )
+        v.button_box("btn-settings", "⚙ Settings", .Hug, .Fixed { pt: 38.0 }, set_st, Msg.OpenSettings)
+    }
+}
+
+// ── Zero-Terminal Hardware Permission Banner ────────────────────────────
+
+priv fn draw_udev_banner(s: AppState, mut v: ui.View<Msg>, c: Palette) {
+    if std.os.windows() {
+        return
+    }
+    let locked_path: Option<str> = .None
+    if !s.connection.is_via_or_vial() {
+        for d in s.last_scan.via_hid_devices {
+            if d.is_via_raw_hid && !d.accessible {
+                locked_path = .Some(d.path.clone())
+                break
+            }
+        }
+    }
+    let needs_uinput = !s.system_health.uinput_accessible && !s.system_health.ydotool_socket_ready
+    if locked_path.is_none() && !needs_uinput {
+        return
+    }
+    let headline = match locked_path {
+        .Some(p) => "One quick click to connect your RP2040 ($p) — no terminal needed."
+        .None => "One quick click to enable built-in gestures (/dev/uinput) — no terminal needed."
+    }
+    let banner_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(245u8, 158u8, 11u8, 0.09))
+        border: .Some(ui.Color.srgb(245u8, 158u8, 11u8, 0.35))
+        border_w: 1.0
+    })
+    v.row("udev-banner", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 10.0
+        align: .Center
+        pad: ui.Insets.xy(16.0, 6.0)
+        style: banner_st
+    }) { mut v =>
+        let msg_st = txt_style(mut v, 12.5, ui.FACE_SEMIBOLD, c.text)
+        v.text("udev-msg", headline, msg_st)
+        v.spacer("udev-grow", .Fill, .Fixed { pt: 1.0 })
+        action_btn(mut v, "btn-pkexec-udev", "Allow Access & Connect", true, false, 36.0, c, Msg.UnlockUdevPkexec)
+        ghost_btn(mut v, "btn-retry-udev", "Retry", true, 36.0, c, Msg.RetryUdev)
+    }
+}
+
+// ── "Don't Get Trapped on a Layer" Nudge Banner ─────────────────────────
+
+priv fn draw_layer_trap_banner(s: AppState, mut v: ui.View<Msg>, c: Palette) {
+    let .Some(trap_l) = s.layer_trap else { return }
+    let banner_st = v.style(ui.Style {
+        bg: .Some(c.accent_dim)
+        border: .Some(c.accent.with_alpha(0.35))
+        border_w: 1.0
+    })
+    v.row("layer-trap-banner", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 10.0
+        align: .Center
+        pad: ui.Insets.xy(16.0, 6.0)
+        style: banner_st
+    }) { mut v =>
+        let m_st = txt_style(mut v, 12.5, ui.FACE_SEMIBOLD, c.text)
+        v.text("trap-msg", "Heads up: Layer $trap_l doesn't have a key back to Layer 0 yet.", m_st)
+        v.spacer("trap-grow", .Fill, .Fixed { pt: 1.0 })
+        action_btn(mut v, "btn-fix-layer-trap", "Add 'Back to Layer 0'", true, false, 34.0, c, Msg.AddLayerReturn { layer_idx: trap_l })
+        ghost_btn(mut v, "btn-dismiss-trap", "Dismiss", true, 34.0, c, Msg.DismissLayerTrap)
+    }
+}
+
+// ── Left Pane: Interactive RP2040 Pad Grid ──────────────────────────────
+
+priv fn draw_pad_chassis(s: AppState, mut v: ui.View<Msg>, c: Palette, panel_w: f32) {
+    let layout = s.workspace.layout()
+    let layer_idx = s.workspace.clamped_layer_idx()
+    if layer_idx >= s.workspace.layers.len() {
+        return
+    }
+    let layer = s.workspace.layers[layer_idx]
+
+    let chassis_st = v.style(ui.Style {
+        bg: .Some(c.chassis)
+        border: .Some(c.border_strong)
+        border_w: 1.0
+        radius: 16.0
+        shadow_blur: 20.0
+        shadow_dy: 8.0
+        shadow_alpha: 0.35
+    })
+
+    v.col("pad-chassis", ui.Box {
+        w: .Fixed { pt: panel_w }
+        h: .Hug
+        gap: 10.0
+        pad: ui.Insets.xy(14.0, 12.0)
+        style: chassis_st
+    }) { mut v =>
+        // Header row
+        v.row("pad-header", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+            let h_st = txt_style(mut v, 13.0, ui.FACE_SEMIBOLD, c.muted)
+            v.text("pad-layout-name", layout.short_name, h_st)
+            v.spacer("pad-h-grow", .Fill, .Fixed { pt: 1.0 })
+            if s.rx_flash_text is .Some(rx) {
+                let rx_st = txt_style(mut v, 12.0, ui.FACE_SEMIBOLD, c.emerald)
+                v.text("pad-rx-flash", rx, rx_st)
+            }
+        }
+
+        // Optional rotary encoder row
+        if layout.has_encoder {
+            let sel_ccw = s.workspace.selected_target == thocky_core.SelectedTarget.EncoderCcw
+            let sel_press = s.workspace.selected_target == thocky_core.SelectedTarget.EncoderPress
+            let sel_cw = s.workspace.selected_target == thocky_core.SelectedTarget.EncoderCw
+
+            v.row("pad-enc-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                let ccw_st = pill_btn_style(
+                    mut v,
+                    if sel_ccw { c.accent_dim } else { c.keycap },
+                    c.keycap_hover,
+                    if sel_ccw { c.accent } else { c.border },
+                    c.accent,
+                    c.text,
+                    12.0,
+                    ui.FACE_SEMIBOLD,
+                    9.0,
+                )
+                v.button_box(
+                    "pad-enc-ccw",
+                    "↺ ${truncate_chars(layer.encoder.ccw.display_label(), 8)}",
+                    .Fill,
+                    .Fixed { pt: 38.0 },
+                    ccw_st,
+                    Msg.SelectTarget { target: .EncoderCcw },
+                )
+
+                if layout.encoder_press_matrix.is_some() {
+                    let press_border = if s.encoder_pressed { c.emerald } else if sel_press { c.accent } else { c.border_strong }
+                    let p_st = pill_btn_style(
+                        mut v,
+                        if sel_press { c.accent_dim } else { c.surface_alt },
+                        c.keycap_hover,
+                        press_border,
+                        c.accent,
+                        c.text,
+                        11.5,
+                        ui.FACE_BOLD,
+                        22.0,
+                    )
+                    v.button_box(
+                        "pad-enc-press",
+                        truncate_chars(layer.encoder.press.display_label(), 8),
+                        .Hug,
+                        .Fixed { pt: 44.0 },
+                        p_st,
+                        Msg.SelectTarget { target: .EncoderPress },
+                    )
+                }
+
+                let cw_st = pill_btn_style(
+                    mut v,
+                    if sel_cw { c.accent_dim } else { c.keycap },
+                    c.keycap_hover,
+                    if sel_cw { c.accent } else { c.border },
+                    c.accent,
+                    c.text,
+                    12.0,
+                    ui.FACE_SEMIBOLD,
+                    9.0,
+                )
+                v.button_box(
+                    "pad-enc-cw",
+                    "↻ ${truncate_chars(layer.encoder.cw.display_label(), 8)}",
+                    .Fill,
+                    .Fixed { pt: 38.0 },
+                    cw_st,
+                    Msg.SelectTarget { target: .EncoderCw },
+                )
+            }
+        }
+
+        // Keycap Grid
+        let tracks: Vec<ui.GridTrack> = []
+        let ci: u64 = 0
+        while ci < layout.cols {
+            tracks.push(ui.GridTrack.fr(1.0))
+            ci += 1
+        }
+        let total = layout.rows * layout.cols
+        v.grid("pad-key-grid", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, tracks) { mut v =>
+            let idx: u64 = 0
+            while idx < total {
+                let entry = if idx < layer.keys.len() { layer.keys[idx].clone() } else { thocky_core.KeyEntry.empty() }
+                let is_sel = s.workspace.selected_target == thocky_core.SelectedTarget.Key { index: idx }
+                let is_pressed = s.pressed_keys.contains(idx)
+                let label = entry.display_label()
+                let badges = entry.gesture_badges()
+
+                let border_col = if is_pressed { c.emerald } else if is_sel { c.accent } else { c.border_strong }
+                let fill_col = if is_pressed {
+                    ui.Color.srgb(34u8, 197u8, 94u8, 0.17)
+                } else if is_sel {
+                    c.keycap_hover
+                } else {
+                    c.keycap
+                }
+                let cap_st = v.style(ui.Style {
+                    bg: .Some(fill_col)
+                    hover_bg: .Some(c.keycap_hover)
+                    border: .Some(border_col)
+                    hover_border: .Some(c.accent)
+                    border_w: if is_sel || is_pressed { 2.0 } else { 1.0 }
+                    radius: 10.0
+                    pad: ui.Insets.xy(8.0, 5.0)
+                    shadow_blur: if is_sel { 12.0 } else { 0.0 }
+                    shadow_alpha: if is_sel { 0.25 } else { 0.0 }
+                })
+                let key_idx = idx
+                v.col("pad-key-$idx", ui.Box {
+                    w: .Fill
+                    h: .Fixed { pt: 56.0 }
+                    gap: 2.0
+                    style: cap_st
+                }) { mut v =>
+                    v.on_click(Msg.SelectTarget { target: .Key { index: key_idx } })
+                    v.row("pad-key-top-$idx", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 3.0 }) { mut v =>
+                        let num_st = txt_style(mut v, 10.0, ui.FACE_MONO, c.muted)
+                        v.text("pad-num-$idx", "${idx + 1}", num_st)
+                        v.spacer("pad-sp-$idx", .Fill, .Fixed { pt: 1.0 })
+                        let bi: u64 = 0
+                        for b in badges {
+                            if bi >= 2 { break }
+                            let tag_st = v.style(ui.Style {
+                                bg: .Some(c.accent.with_alpha(0.18))
+                                color: .Some(c.accent)
+                                font: ui.Font.sized(9.0, ui.FACE_MONO)
+                                radius: 4.0
+                                pad: ui.Insets.xy(4.0, 1.0)
+                            })
+                            v.text("pad-badge-$idx-$bi", b, tag_st)
+                            bi += 1
+                        }
+                    }
+                    let lbl_st = txt_style(mut v, 13.0, ui.FACE_BOLD, c.text)
+                    v.text("pad-lbl-$idx", truncate_chars(label, 10), lbl_st)
+                    if s.workspace.show_advanced_labels {
+                        let info = thocky_core.lookup_by_qmk_code(entry.tap.qmk_code)
+                        let adv_st = txt_style(mut v, 9.5, ui.FACE_MONO, c.muted)
+                        v.text("pad-adv-$idx", truncate_chars(info.qmk, 12), adv_st)
+                    }
+                }
+                idx += 1
+            }
+        }
+    }
+}
+
+priv fn draw_pad_panel(s: AppState, mut v: ui.View<Msg>, c: Palette, compact: bool) {
+    if !compact {
+        v.scroll("pad-scroll", ui.Box { w: .Fixed { pt: 334.0 }, h: .Fill }) { mut v =>
+            draw_pad_chassis(s, mut v, c, 320.0)
+        }
+    } else {
+        v.col("pad-compact-wrap", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+            draw_pad_chassis(s, mut v, c, 360.0)
+        }
+    }
+}
+
+// ── Gesture Tabs Row (Tap / Double Tap / Hold / Tap + Hold) ─────────────
+
+priv fn draw_gesture_tabs(s: AppState, mut v: ui.View<Msg>, c: Palette) {
+    let entry = s.workspace.selected_entry_cloned()
+    let tracks: [ui.GridTrack; 4] = [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)]
+    v.grid("gesture-strip", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, tracks) { mut v =>
+        for kind in thocky_core.GestureKind.all() {
+            let selected = s.active_gesture == kind
+            let bound = entry.gesture_cloned(kind)
+            let bound_lbl = match bound {
+                .Some(g) => if g.label.is_empty() { thocky_core.lookup_by_qmk_code(g.qmk_code).label } else { g.label.clone() }
+                .None => "Empty"
+            }
+            let key_name = match kind {
+                .Tap => "gesture-tap"
+                .DoubleTap => "gesture-double-tap"
+                .Hold => "gesture-hold"
+                .TapHold => "gesture-tap-hold"
+            }
+            let tab_st = v.style(ui.Style {
+                bg: .Some(if selected { c.accent_dim } else { c.surface_alt })
+                hover_bg: .Some(c.keycap_hover)
+                border: .Some(if selected { c.accent } else { c.border })
+                hover_border: .Some(c.accent)
+                border_w: if selected { 1.5 } else { 1.0 }
+                radius: 10.0
+                pad: ui.Insets.xy(10.0, 8.0)
+            })
+            let gkind = kind
+            v.col(key_name, ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: tab_st }) { mut v =>
+                v.on_click(Msg.SelectGesture { kind: gkind })
+                let k_st = txt_style(mut v, 12.0, ui.FACE_SEMIBOLD, if selected { c.accent } else { c.muted })
+                v.text("$key_name-k", kind.label(), k_st)
+                let v_st = txt_style(mut v, 14.0, ui.FACE_BOLD, if bound.is_some() { c.text } else { c.muted })
+                v.text("$key_name-v", truncate_chars(bound_lbl, 14), v_st)
+            }
+        }
+    }
+}
+
+// ── Right Pane: Progressive-Disclosure Action Editor ────────────────────
+
+priv fn draw_compact_editor(s: AppState, mut v: ui.View<Msg>, c: Palette) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(c.surface)
+        border: .Some(c.border)
+        border_w: 1.0
+        radius: 12.0
+        pad: ui.Insets.xy(14.0, 10.0)
+    })
+    if s.action_mode == .Macro {
+        v.col("compact-editor", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+            draw_macro_mode_body(s, mut v, c)
+        }
+        return
+    }
+
+    let entry = s.workspace.selected_entry_cloned()
+    let current = entry.gesture_cloned(s.active_gesture)
+    let (curr_title, curr_detail) = match current {
+        .Some(g) => {
+            let info = thocky_core.lookup_by_qmk_code(g.qmk_code)
+            let name = if g.label.is_empty() { info.label.clone() } else { g.label.clone() }
+            let detail = if !g.steps.is_empty() {
+                thocky_core.steps_to_display_summary(g.steps)
+            } else {
+                info.desc.clone()
+            }
+            let full = if s.workspace.show_advanced_labels { "$detail · ${info.qmk}" } else { move detail }
+            (move name, move full)
+        }
+        .None => ("Empty", "Pick below or record a key")
+    }
+    let rec_txt = if s.recording_key { "Press key…" } else { "Record" }
+
+    v.col("compact-editor", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+        v.row("compact-ed-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.row("compact-ed-info", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                let t_st = txt_style(mut v, 17.0, ui.FACE_BOLD, if current.is_some() { c.text } else { c.muted })
+                v.text("compact-curr-title", truncate_chars(curr_title, 14), t_st)
+                let d_st = txt_style(mut v, 12.0, ui.FACE_MEDIUM, c.muted)
+                v.text("compact-curr-detail", truncate_chars(curr_detail, 26), d_st)
+            }
+            action_btn(mut v, "btn-record-key", rec_txt, s.recording_key, false, 38.0, c, Msg.ToggleRecordKey)
+            action_btn(mut v, "mode-macro", "Macro", false, false, 38.0, c, Msg.SetActionMode { mode: .Macro })
+            action_btn(mut v, "undo-binding", "Undo", false, !s.can_undo_binding(), 38.0, c, Msg.UndoBinding)
+            ghost_btn(mut v, "btn-clear-gesture", "Clear", true, 38.0, c, Msg.ClearActiveGesture)
+        }
+
+        if s.connection.is_via_or_vial() && entry.app_mode.is_some() {
+            let msg_txt = match entry.app_mode {
+                .Some(.KeepTap) => "Pad tap + app gestures"
+                _ => "App only · Needs Thocky open"
+            }
+            let warn_st = v.style(ui.Style {
+                bg: .Some(c.amber.with_alpha(0.10))
+                border: .Some(c.amber.with_alpha(0.35))
+                border_w: 1.0
+                radius: 8.0
+                pad: ui.Insets.xy(10.0, 6.0)
+            })
+            v.row("compact-app-mode-bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: warn_st }) { mut v =>
+                let w_st = txt_style(mut v, 12.5, ui.FACE_SEMIBOLD, c.amber)
+                v.text("compact-app-mode-txt", msg_txt, w_st)
+                v.spacer("compact-app-mode-sp", .Fill, .Fixed { pt: 1.0 })
+                action_btn(mut v, "change-gesture-mode", "Change", false, false, 34.0, c, Msg.OpenAppGestureChange)
+            }
+        }
+
+        if entry.has_extra_gestures() && (!s.connection.basic_via_only() || entry.app_mode.is_some()) {
+            v.row("compact-term-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                let ts_st = txt_style(mut v, 12.5, ui.FACE_MEDIUM, c.muted)
+                v.text("compact-tap-speed-lbl", "Tap speed", ts_st)
+                action_btn(mut v, "btn-term-minus", "−", false, false, 34.0, c, Msg.AdjustTermMs { delta: -25 })
+                let ms_st = txt_style(mut v, 12.5, ui.FACE_MONO, c.text)
+                v.text("compact-tap-speed-val", "${entry.term_ms.as_u16()} ms", ms_st)
+                action_btn(mut v, "btn-term-plus", "+", false, false, 34.0, c, Msg.AdjustTermMs { delta: 25 })
+            }
+        }
+    }
+}
+
+priv fn draw_editor_panel(s: AppState, mut v: ui.View<Msg>, c: Palette, compact: bool) {
+    let layout = s.workspace.layout()
+    let entry = s.workspace.selected_entry_cloned()
+    let target_title = match s.workspace.selected_target {
+        .Key { index } => "Key ${index + 1}"
+        .EncoderCw => "Knob Right"
+        .EncoderCcw => "Knob Left"
+        .EncoderPress => "Knob Push"
+    }
+    let key_is_pressed = match s.workspace.selected_target {
+        .Key { index } => s.pressed_keys.contains(index)
+        .EncoderPress => s.encoder_pressed
+        _ => false
+    }
+    let key_has_any = !entry.tap.is_empty() || entry.has_extra_gestures()
+    let show_strip = s.show_extra_gestures || entry.has_extra_gestures()
+
+    let card_st = v.style(ui.Style {
+        bg: .Some(c.surface)
+        border: .Some(c.border)
+        border_w: 1.0
+        radius: 14.0
+        pad: ui.Insets.xy(20.0, 18.0)
+    })
+    v.col("editor-panel", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: card_st }) { mut v =>
+        // Header row
+        v.row("editor-header", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            if s.workspace.single_button_mode && !compact {
+                let listening = s.awaiting_button_detect
+                let dot_col = if key_is_pressed { c.emerald } else if listening { c.amber } else { c.accent }
+                let hero_bg = if key_is_pressed {
+                    ui.Color.srgb(34u8, 197u8, 94u8, 0.14)
+                } else if listening {
+                    ui.Color.srgb(245u8, 158u8, 11u8, 0.10)
+                } else {
+                    c.surface_alt
+                }
+                let hero_st = v.style(ui.Style {
+                    bg: .Some(hero_bg)
+                    hover_bg: .Some(c.keycap_hover)
+                    border: .Some(if key_is_pressed || listening { dot_col } else { c.border_strong })
+                    hover_border: .Some(c.accent)
+                    border_w: 1.0
+                    radius: 10.0
+                    pad: ui.Insets.xy(12.0, 0.0)
+                })
+                v.row("hero-single-button", ui.Box {
+                    w: .Hug
+                    h: .Fixed { pt: 40.0 }
+                    gap: 8.0
+                    align: .Center
+                    style: hero_st
+                }) { mut v =>
+                    v.on_click(Msg.StartButtonDetect)
+                    let d_st = v.style(ui.Style { bg: .Some(dot_col), radius: 4.0 })
+                    v.rect("hero-dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: d_st })
+                    let t_lbl = if key_is_pressed { "$target_title · Pressed" }
+                        else if listening { "Press your switch…" }
+                        else { target_title.clone() }
+                    let ttl_st = txt_style(mut v, 18.0, ui.FACE_BOLD, c.text)
+                    v.text("hero-title", t_lbl, ttl_st)
+                }
+            } else {
+                let ttl_st = txt_style(mut v, 21.0, ui.FACE_BOLD, c.text)
+                v.text("editor-title", target_title, ttl_st)
+            }
+
+            if s.workspace.show_advanced_labels {
+                if s.workspace.selected_target is .Key { index } {
+                    let r = index / layout.cols + layout.key_row_offset
+                    let col_i = index % layout.cols
+                    let pin = if index < layout.pin_labels.len() { " · ${layout.pin_labels[index]}" } else { "" }
+                    let adv_st = txt_style(mut v, 11.5, ui.FACE_MONO, c.muted)
+                    v.text("editor-adv", "R$r C$col_i$pin", adv_st)
+                }
+            }
+
+            draw_save_status_pill(s, mut v, c)
+            v.spacer("ed-h-grow", .Fill, .Fixed { pt: 1.0 })
+
+            if s.can_undo_binding() {
+                action_btn(mut v, "undo-binding", "Undo", false, false, 36.0, c, Msg.UndoBinding)
+            }
+            if s.can_redo_binding() {
+                action_btn(mut v, "redo-binding", "Redo", false, false, 36.0, c, Msg.RedoBinding)
+            }
+            if !compact {
+                ghost_btn(mut v, "btn-copy-key", "Copy", true, 36.0, c, Msg.CopySelectedKey)
+                if s.copied_key.is_some() {
+                    action_btn(mut v, "btn-paste-key", "Paste", false, false, 36.0, c, Msg.PasteSelectedKey)
+                }
+                if !s.workspace.single_button_mode {
+                    action_btn(
+                        mut v,
+                        "btn-swap-key",
+                        if s.swap_source.is_some() { "Swapping…" } else { "Swap" },
+                        s.swap_source.is_some(),
+                        false,
+                        36.0,
+                        c,
+                        Msg.ToggleSwapKey,
+                    )
+                }
+            }
+            if key_has_any {
+                ghost_btn(mut v, "btn-clear-key", "Clear", true, 36.0, c, Msg.ClearEntireKey)
+            }
+        }
+
+        // Persistent gesture summary pills when extra gestures are collapsed in single-button mode
+        if !show_strip && s.workspace.single_button_mode {
+            let pills = s.gesture_summary_pills()
+            if !pills.is_empty() {
+                v.row("gesture-summary-pills", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    let pi: u64 = 0
+                    for ptxt in pills {
+                        let pst = v.style(ui.Style {
+                            bg: .Some(c.accent_dim)
+                            border: .Some(c.accent.with_alpha(0.35))
+                            border_w: 1.0
+                            color: .Some(c.accent)
+                            font: ui.Font.sized(11.5, ui.FACE_MONO)
+                            radius: 8.0
+                            pad: ui.Insets.xy(8.0, 3.0)
+                        })
+                        v.text("gpill-$pi", ptxt, pst)
+                        pi += 1
+                    }
+                }
+            }
+        }
+
+        // Plain-English Key Story (calm, zero QMK jargon)
+        let story_st = v.style(ui.Style {
+            bg: .Some(c.accent_dim.with_alpha(0.08))
+            border: .Some(c.border)
+            border_w: 1.0
+            color: .Some(c.muted)
+            font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
+            radius: 9.0
+            pad: ui.Insets.xy(11.0, 6.0)
+        })
+        v.text("key-story-line", thocky_core.describe_entry_story(entry), story_st)
+
+        if show_strip && s.supports_gesture(.DoubleTap) {
+            draw_gesture_tabs(s, mut v, c)
+        }
+
+        if s.connection.is_via_or_vial() && entry.app_mode.is_some() {
+            let msg_txt = match entry.app_mode {
+                .Some(.KeepTap) => "Pad tap + app gestures"
+                _ => "App only · Needs Thocky open"
+            }
+            let warn_st = v.style(ui.Style {
+                bg: .Some(c.amber.with_alpha(0.10))
+                border: .Some(c.amber.with_alpha(0.35))
+                border_w: 1.0
+                radius: 10.0
+                pad: ui.Insets.xy(12.0, 8.0)
+            })
+            v.row("app-mode-bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: warn_st }) { mut v =>
+                let w_st = txt_style(mut v, 13.0, ui.FACE_SEMIBOLD, c.amber)
+                v.text("app-mode-txt", msg_txt, w_st)
+                v.spacer("app-mode-sp", .Fill, .Fixed { pt: 1.0 })
+                action_btn(mut v, "change-gesture-mode", "Change", false, false, 34.0, c, Msg.OpenAppGestureChange)
+            }
+        }
+
+        if s.action_mode == .Key {
+            draw_key_mode_body(s, mut v, c, compact, show_strip)
+        } else {
+            draw_macro_mode_body(s, mut v, c)
+        }
+    }
+}
+
+priv fn draw_save_status_pill(s: AppState, mut v: ui.View<Msg>, c: Palette) {
+    if !s.connection.is_via_or_vial() {
+        return
+    }
+    let pill: Option<(str, ui.Color)> = match s.save_status {
+        .Saving => .Some(("Saving…", c.amber))
+        .Failed { .. } => .Some(("Save failed", c.danger))
+        .Saved => .Some(("✓ Saved on pad", c.emerald))
+        _ => .None
+    }
+    if pill is .Some((label, col)) {
+        let st = v.style(ui.Style {
+            bg: .Some(col.with_alpha(0.14))
+            border: .Some(col.with_alpha(0.4))
+            border_w: 1.0
+            color: .Some(col)
+            font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+            radius: 13.0
+            pad: ui.Insets.xy(9.0, 4.0)
+        })
+        v.text("save-status-pill", label, st)
+    }
+}
+
+priv fn draw_key_mode_body(s: AppState, mut v: ui.View<Msg>, c: Palette, compact: bool, show_strip: bool) {
+    let entry = s.workspace.selected_entry_cloned()
+    let current = entry.gesture_cloned(s.active_gesture)
+
+    let (curr_title, curr_detail) = match current {
+        .Some(g) => {
+            let info = thocky_core.lookup_by_qmk_code(g.qmk_code)
+            let name = if g.label.is_empty() { info.label.clone() } else { g.label.clone() }
+            let detail = if !g.steps.is_empty() {
+                thocky_core.steps_to_display_summary(g.steps)
+            } else {
+                info.desc.clone()
+            }
+            let full_detail = if s.workspace.show_advanced_labels { "$detail · ${info.qmk}" } else { move detail }
+            (move name, move full_detail)
+        }
+        .None => ("Nothing assigned", "Pick below or record a key")
+    }
+
+    let main_st = v.style(ui.Style {
+        bg: .Some(c.chassis)
+        border: .Some(c.border_strong)
+        border_w: 1.0
+        radius: 12.0
+        pad: ui.Insets.xy(16.0, 14.0)
+    })
+
+    v.col("key-body", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+        v.col("key-main-card", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: main_st }) { mut v =>
+            v.row("key-main-row", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                v.col("key-main-info", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                    let g_st = txt_style(mut v, 10.5, ui.FACE_MONO, c.accent)
+                    v.text("key-g-lbl", std.text.upper(s.active_gesture.label()), g_st)
+                    let t_st = txt_style(mut v, 22.0, ui.FACE_BOLD, if current.is_some() { c.text } else { c.muted })
+                    v.text("key-curr-title", curr_title, t_st)
+                    let d_st = txt_style(mut v, 13.0, ui.FACE_MEDIUM, c.muted)
+                    v.text("key-curr-detail", curr_detail, d_st)
+                }
+
+                let rec_txt = if s.recording_key { "Press any key… (Esc)" } else { "● Record a key" }
+                let rec_st = pill_btn_style(
+                    mut v,
+                    if s.recording_key { c.amber } else { c.surface_alt },
+                    if s.recording_key { c.amber } else { c.keycap_hover },
+                    if s.recording_key { c.amber } else { c.border_strong },
+                    c.accent,
+                    if s.recording_key { c.bg } else { c.text },
+                    13.5,
+                    ui.FACE_BOLD,
+                    10.0,
+                )
+                v.button_box("btn-record-key", rec_txt, .Hug, .Fixed { pt: 46.0 }, rec_st, Msg.ToggleRecordKey)
+            }
+
+            if s.renaming_key {
+                v.row("rename-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    let fld_st = v.style(ui.Style {
+                        bg: .Some(c.surface)
+                        border: .Some(c.border_strong)
+                        border_w: 1.0
+                        color: .Some(c.text)
+                        radius: 8.0
+                        pad: ui.Insets.xy(10.0, 6.0)
+                    })
+                    v.field(
+                        "input-key-label",
+                        "Keycap label",
+                        s.label_text,
+                        ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: fld_st },
+                    ) { move text => Msg.SetLabelText { text: move text } }
+                    action_btn(mut v, "btn-rename-done", "Done", false, false, 38.0, c, Msg.ToggleRenameKey)
+                }
+            }
+        }
+
+        // Secondary actions row
+        v.row("key-actions-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            if compact || (s.workspace.dock_auto_hide && !s.dock_open) {
+                action_btn(
+                    mut v,
+                    "choose-shortcut",
+                    if compact { "Pick an action →" } else { "Pick an action ▴" },
+                    true,
+                    false,
+                    40.0,
+                    c,
+                    Msg.OpenDock,
+                )
+            }
+            if !show_strip && s.supports_gesture(.DoubleTap) {
+                action_btn(mut v, "btn-expand-gestures", "+ Extra gestures", false, false, 40.0, c, Msg.ExpandGestures)
+            }
+            action_btn(mut v, "mode-macro", "Macro", false, false, 40.0, c, Msg.SetActionMode { mode: .Macro })
+            if current.is_some() {
+                ghost_btn(mut v, "btn-test-action", "▶ Test", false, 40.0, c, Msg.TestActiveAction)
+            }
+            if !s.renaming_key && current.is_some() {
+                ghost_btn(mut v, "btn-rename-key", "Rename", false, 40.0, c, Msg.ToggleRenameKey)
+            }
+            if current.is_some() && show_strip {
+                v.spacer("act-grow", .Fill, .Fixed { pt: 1.0 })
+                ghost_btn(mut v, "btn-clear-gesture", "Clear ${s.active_gesture.label()}", true, 40.0, c, Msg.ClearActiveGesture)
+            }
+        }
+
+        // Tap speed control + Live Hold Rhythm Bar + "Match my press" calibration
+        let can_tune_term = show_strip && (!s.connection.basic_via_only() || entry.app_mode.is_some())
+        if can_tune_term {
+            let term_u64 = entry.term_ms.as_u64()
+            let live_ms: u64 = if s.press_elapsed_ms > 0 { s.press_elapsed_ms } else { s.last_hold_ms ?? 0 }
+            let is_hold = live_ms >= term_u64
+            let bar_col = if is_hold { c.violet } else { c.emerald }
+            let max_scale = if term_u64 * 2 > 600 { term_u64 * 2 } else { 600 }
+            let fill_px: f32 = if live_ms == 0 { 0.0 } else {
+                let ratio = live_ms.to_f32() / max_scale.to_f32()
+                let clamped_r = if ratio > 1.0 { 1.0 } else { ratio }
+                clamped_r * 240.0
+            }
+            let rbox_st = v.style(ui.Style {
+                bg: .Some(c.chassis)
+                border: .Some(c.border)
+                border_w: 1.0
+                radius: 10.0
+                pad: ui.Insets.xy(12.0, 8.0)
+            })
+            v.col("tap-rhythm-box", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: rbox_st }) { mut v =>
+                v.row("tap-term-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    let ts_st = txt_style(mut v, 13.0, ui.FACE_MEDIUM, c.muted)
+                    v.text("tap-speed-lbl", "Tap speed", ts_st)
+                    action_btn(mut v, "btn-term-minus", "−", false, false, 34.0, c, Msg.AdjustTermMs { delta: -25 })
+                    let ms_st = txt_style(mut v, 13.0, ui.FACE_MONO, c.text)
+                    v.text("tap-speed-val", "${entry.term_ms.as_u16()} ms", ms_st)
+                    action_btn(mut v, "btn-term-plus", "+", false, false, 34.0, c, Msg.AdjustTermMs { delta: 25 })
+                    if s.press_elapsed_ms > 0 {
+                        let p_st = txt_style(mut v, 12.0, ui.FACE_MONO, bar_col)
+                        v.text("tap-live-hold", "Holding: ${s.press_elapsed_ms} ms", p_st)
+                    } else if s.last_hold_ms is .Some(ms) {
+                        let kind_txt = if ms >= term_u64 { "Hold" } else { "Tap" }
+                        let p_st = txt_style(mut v, 12.0, ui.FACE_MONO, bar_col)
+                        v.text("tap-last-hold", "Last press: ${ms} ms ($kind_txt)", p_st)
+                        v.spacer("tap-sp", .Fill, .Fixed { pt: 1.0 })
+                        ghost_btn(mut v, "btn-match-press", "Match my press", false, 32.0, c, Msg.MatchLastPress)
+                    }
+                }
+                let track_st = v.style(ui.Style { bg: .Some(c.bg), border: .Some(c.border), border_w: 1.0, radius: 5.0 })
+                v.row("tap-rhythm-track", ui.Box { w: .Fixed { pt: 240.0 }, h: .Fixed { pt: 8.0 }, style: track_st }) { mut v =>
+                    let fill_st = v.style(ui.Style { bg: .Some(bar_col), radius: 4.0 })
+                    v.rect("tap-rhythm-fill", ui.Box { w: .Fixed { pt: fill_px }, h: .Fill, style: fill_st })
+                }
+            }
+        }
+    }
+}
+
+// ── Macro Builder ───────────────────────────────────────────────────────
+
+priv fn draw_macro_mode_body(s: AppState, mut v: ui.View<Msg>, c: Palette) {
+    let slot = s.active_macro_slot
+    let (used_b, cap_b) = s.macro_eeprom_usage()
+    let over_cap = cap_b > 0 && used_b > cap_b
+    let near_cap = cap_b > 0 && used_b * 100 / cap_b >= 80
+    let budget_col = if over_cap { c.danger } else if near_cap { c.amber } else { c.muted }
+
+    v.col("macro-body", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+        v.row("macro-top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            ghost_btn(mut v, "mode-key", "← Back to key", false, 38.0, c, Msg.SetActionMode { mode: .Key })
+            let bud_st = v.style(ui.Style {
+                bg: .Some(c.chassis)
+                border: .Some(budget_col.with_alpha(0.4))
+                border_w: 1.0
+                color: .Some(budget_col)
+                font: ui.Font.sized(11.5, ui.FACE_MONO)
+                radius: 8.0
+                pad: ui.Insets.xy(8.0, 4.0)
+            })
+            v.text("macro-eeprom-budget", "$used_b / $cap_b B", bud_st)
+            v.spacer("macro-top-sp", .Fill, .Fixed { pt: 1.0 })
+            action_btn(mut v, "btn-toggle-macro-slots", "Slot M$slot", false, false, 38.0, c, Msg.ToggleMacroSlots)
+            action_btn(mut v, "btn-bind-macro-slot", "Use M$slot", false, false, 38.0, c, Msg.BindMacroSlot { slot })
+            action_btn(
+                mut v,
+                "btn-write-macros",
+                "Save macros",
+                true,
+                over_cap || (s.connection.is_via_or_vial() && !s.macro_bank_read),
+                38.0,
+                c,
+                Msg.WriteViaMacros,
+            )
+        }
+
+        // Friendly Macro Slot Name + Quick Presets
+        let nfld_st = v.style(ui.Style {
+            bg: .Some(c.chassis)
+            border: .Some(c.border_strong)
+            border_w: 1.0
+            color: .Some(c.text)
+            radius: 8.0
+            pad: ui.Insets.xy(10.0, 6.0)
+        })
+        v.row("macro-name-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.field(
+                "input-macro-slot-name",
+                "Friendly name for M$slot (e.g. Git Status)",
+                s.macro_slot_name,
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: nfld_st },
+            ) { move text => Msg.SetMacroSlotName { text: move text } }
+            ghost_btn(mut v, "btn-macro-preset-enter", "+Enter", false, 36.0, c, Msg.AddMacroPresetEnter)
+            ghost_btn(mut v, "btn-macro-preset-d50", "+50ms", false, 36.0, c, Msg.AddMacroPresetDelay50)
+        }
+
+        if s.show_macro_slots {
+            let tracks: [ui.GridTrack; 8] = [
+                ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0),
+                ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0),
+            ]
+            v.grid("macro-slot-grid", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, tracks) { mut v =>
+                let i: u64 = 0
+                while i < 16 {
+                    let active = s.active_macro_slot == i
+                    let non_empty = i < s.workspace.via_macros.len() && !s.workspace.via_macros[i].steps.is_empty()
+                    let slot_lbl = if i < s.workspace.via_macros.len() && !s.workspace.via_macros[i].name.trim().is_empty() {
+                        truncate_chars(s.workspace.via_macros[i].name.trim(), 7)
+                    } else {
+                        "M$i"
+                    }
+                    let st = pill_btn_style(
+                        mut v,
+                        if active { c.accent_dim } else { c.chassis },
+                        c.keycap_hover,
+                        if active { c.accent } else { c.border },
+                        c.accent,
+                        if active { c.accent } else if non_empty { c.text } else { c.muted },
+                        11.5,
+                        ui.FACE_MONO,
+                        8.0,
+                    )
+                    v.button_box("macro-slot-$i", slot_lbl, .Fill, .Fixed { pt: 36.0 }, st, Msg.SelectMacroSlot { slot: i })
+                    i += 1
+                }
+            }
+        }
+
+        // Step list
+        let steps = s.active_macro_steps()
+        let list_st = v.style(ui.Style {
+            bg: .Some(c.bg)
+            border: .Some(c.border)
+            border_w: 1.0
+            radius: 10.0
+            pad: ui.Insets.all(6.0)
+        })
+        v.scroll("macro-step-scroll", ui.Box { w: .Fill, h: .Fill, min_h: 110.0, gap: 5.0, style: list_st }) { mut v =>
+            if steps.is_empty() {
+                let emp_st = txt_style(mut v, 13.0, ui.FACE_MEDIUM, c.muted)
+                v.text("macro-empty", "Empty — click Record or add a step below.", emp_st)
+            } else {
+                let idx: u64 = 0
+                for step in steps {
+                    let tag_col = match step {
+                        .Text { .. } => c.emerald
+                        .Delay { .. } => c.amber
+                        .Media { .. } => c.violet
+                        _ => c.accent
+                    }
+                    let row_st = v.style(ui.Style {
+                        bg: .Some(c.chassis)
+                        border: .Some(c.border)
+                        border_w: 1.0
+                        radius: 8.0
+                        pad: ui.Insets.xy(10.0, 6.0)
+                    })
+                    let step_idx = idx
+                    v.row("macro-step-$idx", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: row_st }) { mut v =>
+                        let tg_st = v.style(ui.Style {
+                            bg: .Some(tag_col.with_alpha(0.18))
+                            color: .Some(tag_col)
+                            font: ui.Font.sized(10.0, ui.FACE_MONO)
+                            radius: 4.0
+                            pad: ui.Insets.xy(5.0, 2.0)
+                        })
+                        v.text("mtag-$idx", step.tag(), tg_st)
+                        let desc_st = txt_style(mut v, 12.0, ui.FACE_MONO, c.text)
+                        v.text("mdesc-$idx", step.describe(), desc_st)
+                        v.spacer("msp-$idx", .Fill, .Fixed { pt: 1.0 })
+                        ghost_btn(mut v, "macro-up-$idx", "↑", false, 34.0, c, Msg.MoveMacroStep { idx: step_idx, delta: -1 })
+                        ghost_btn(mut v, "macro-dn-$idx", "↓", false, 34.0, c, Msg.MoveMacroStep { idx: step_idx, delta: 1 })
+                        ghost_btn(mut v, "macro-del-$idx", "✕", true, 34.0, c, Msg.RemoveMacroStep { idx: step_idx })
+                    }
+                    idx += 1
+                }
+            }
+        }
+
+        // Add row 1: Record + Key select + Tap/Down/Up
+        let basic = thocky_core.basic_keys()
+        let key_opts: Vec<str> = []
+        for bk in basic { key_opts.push(bk.label.clone()) }
+        v.row("macro-add-1", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            let rec_st = pill_btn_style(
+                mut v,
+                if s.recording_macro { c.danger } else { c.accent },
+                if s.recording_macro { c.danger } else { c.accent },
+                if s.recording_macro { c.danger } else { c.accent },
+                c.text,
+                c.bg,
+                12.5,
+                ui.FACE_BOLD,
+                9.0,
+            )
+            v.button_box(
+                "btn-macro-record",
+                if s.recording_macro { "■ Stop" } else { "● Record" },
+                .Hug,
+                .Fixed { pt: 38.0 },
+                rec_st,
+                Msg.ToggleRecordMacro,
+            )
+            ui.kit.select(
+                mut v,
+                "macro-key-select",
+                "Key",
+                key_opts,
+                .Some(s.macro_key_idx),
+                s.open_popup == .Some(.MacroKeySelect),
+                .Dark,
+                Msg.TogglePopup { id: .MacroKeySelect },
+            ) { idx => Msg.SelectMacroKey { idx } }
+            action_btn(mut v, "btn-macro-add-tap", "+Tap", false, false, 38.0, c, Msg.AddMacroTap)
+            ghost_btn(mut v, "btn-macro-add-down", "+Down", false, 38.0, c, Msg.AddMacroDown)
+            ghost_btn(mut v, "btn-macro-add-up", "+Up", false, 38.0, c, Msg.AddMacroUp)
+        }
+
+        // Add row 2: Text + Wait delay
+        let fld_st = v.style(ui.Style {
+            bg: .Some(c.chassis)
+            border: .Some(c.border_strong)
+            border_w: 1.0
+            color: .Some(c.text)
+            radius: 8.0
+            pad: ui.Insets.xy(10.0, 6.0)
+        })
+        v.row("macro-add-2", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.field(
+                "input-macro-text",
+                "Text to type…",
+                s.macro_text,
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: fld_st },
+            ) { move text => Msg.SetMacroText { text: move text } }
+            action_btn(mut v, "btn-macro-add-text", "+Text", false, false, 38.0, c, Msg.AddMacroText)
+            v.field(
+                "input-macro-delay",
+                "ms",
+                s.macro_delay,
+                ui.FieldSpec { w: .Fixed { pt: 68.0 }, h: .Fixed { pt: 38.0 }, style: fld_st },
+            ) { move text => Msg.SetMacroDelay { text: move text } }
+            action_btn(mut v, "btn-macro-add-delay", "+Wait", false, false, 38.0, c, Msg.AddMacroDelay)
+        }
+    }
+}
+
+// ── Bottom Picker Dock ──────────────────────────────────────────────────
+
+priv fn draw_picker_dock(s: AppState, mut v: ui.View<Msg>, c: Palette, width: f32, compact: bool) {
+    let query = s.picker_search.trim()
+    let searching = !query.is_empty()
+
+    let dock_st = v.style(ui.Style {
+        bg: .Some(c.surface)
+        border: .Some(c.border)
+        border_w: 1.0
+        radius: 14.0
+        pad: ui.Insets.xy(12.0, 10.0)
+    })
+
+    v.col("picker-dock", ui.Box {
+        w: .Fill
+        h: if compact { .Hug } else { .Fill }
+        gap: 8.0
+        style: dock_st
+    }) { mut v =>
+        // Toolbar: tabs + search + auto-hide
+        v.row("dock-toolbar", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            for tab in DockTab.all() {
+                let active = !searching && s.dock_tab == tab
+                let lbl = if compact && tab == .PadMacros { "More" } else { tab.label() }
+                let tab_st = pill_btn_style(
+                    mut v,
+                    if active { c.accent_dim } else { ui.Color.clear() },
+                    c.surface_alt,
+                    if active { c.accent } else { c.border },
+                    c.accent,
+                    if active { c.accent } else { c.muted },
+                    13.0,
+                    ui.FACE_SEMIBOLD,
+                    8.0,
+                )
+                v.button_box("dock-tab-${tab.label()}", lbl, .Hug, .Fixed { pt: 38.0 }, tab_st, Msg.SelectDockTab { tab })
+            }
+
+            v.spacer("dock-tb-sp", .Fill, .Fixed { pt: 1.0 })
+
+            let srch_st = v.style(ui.Style {
+                bg: .Some(c.chassis)
+                border: .Some(c.border_strong)
+                border_w: 1.0
+                color: .Some(c.text)
+                radius: 8.0
+                pad: ui.Insets.xy(10.0, 6.0)
+            })
+            v.field(
+                "input-picker-search",
+                "Find…",
+                s.picker_search,
+                ui.FieldSpec { w: .Fixed { pt: if compact { 140.0 } else { 180.0 } }, h: .Fixed { pt: 36.0 }, style: srch_st },
+            ) { move text => Msg.SetPickerSearch { text: move text } }
+
+            if !compact {
+                action_btn(mut v, "btn-dock-autohide", "Auto-hide", s.workspace.dock_auto_hide, false, 36.0, c, Msg.ToggleDockAutoHide)
+                if s.workspace.dock_auto_hide && s.dock_open {
+                    ghost_btn(mut v, "btn-dock-hide", "Hide ▾", false, 36.0, c, Msg.CloseDock)
+                }
+            }
+        }
+
+        // Content area
+        v.scroll("dock-scroll", ui.Box { w: .Fill, h: if compact { .Hug } else { .Fill }, gap: 8.0 }) { mut v =>
+            if searching {
+                draw_search_results(query, s, mut v, c, width)
+            } else {
+                match s.dock_tab {
+                    .Shortcuts => draw_shortcuts_view(s, mut v, c, compact)
+                    .Keyboard => draw_keyboard_view(s, mut v, c, width, compact)
+                    .Media => draw_media_view(s, mut v, c, compact)
+                    .PadMacros => draw_pad_macros_view(s, mut v, c, compact)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_key_tile(
+    mut v: ui.View<Msg>,
+    key: str,
+    def: thocky_core.KeyDef,
+    show_qmk: bool,
+    show_desc: bool,
+    h: f32,
+    c: Palette,
+) {
+    let sub: Option<str> = if show_qmk {
+        .Some(def.qmk.clone())
+    } else if show_desc && def.desc != def.qmk && def.desc != def.label {
+        .Some(def.desc.clone())
+    } else {
+        .None
+    }
+    let tile_st = v.style(ui.Style {
+        bg: .Some(c.surface_alt)
+        hover_bg: .Some(c.keycap_hover)
+        border: .Some(c.border)
+        hover_border: .Some(c.accent)
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.xy(6.0, 4.0)
+    })
+    let code = def.code
+    v.col(key, ui.Box {
+        w: .Fill
+        h: .Fixed { pt: h }
+        align: .Center
+        justify: .Center
+        gap: 1.0
+        style: tile_st
+    }) { mut v =>
+        v.on_click(Msg.PickKeyCode { code })
+        let l_st = txt_style(mut v, 13.0, ui.FACE_SEMIBOLD, c.text)
+        v.text("$key-l", truncate_chars(def.label, 11), l_st)
+        if sub is .Some(s_txt) {
+            let s_st = txt_style(mut v, 10.0, ui.FACE_MONO, c.muted)
+            v.text("$key-s", truncate_chars(s_txt, 16), s_st)
+        }
+    }
+}
+
+priv fn draw_search_results(query: str, s: AppState, mut v: ui.View<Msg>, c: Palette, width: f32) {
+    let list = thocky_core.search_key_defs(query)
+    if list.is_empty() {
+        let m_st = txt_style(mut v, 13.0, ui.FACE_MEDIUM, c.muted)
+        v.text("search-empty", "Nothing matching \"$query\"", m_st)
+        return
+    }
+    let cols_f = (width - 56.0) / 112.0
+    let cols: u64 = if cols_f < 4.0 { 4 } else if cols_f > 10.0 { 10 } else { cols_f.to_u64() }
+    let tracks: Vec<ui.GridTrack> = []
+    let ci: u64 = 0
+    while ci < cols {
+        tracks.push(ui.GridTrack.fr(1.0))
+        ci += 1
+    }
+    v.grid("search-grid", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, tracks) { mut v =>
+        let i: u64 = 0
+        for def in list {
+            if i >= 30 { break }
+            draw_key_tile(mut v, "kc-tile-$i", def, s.workspace.show_advanced_labels, true, 46.0, c)
+            i += 1
+        }
+    }
+}
+
+priv fn shortcut_defs_for_codes(codes: [u16]) -> Vec<thocky_core.KeyDef> {
+    let all = thocky_core.shortcut_keys()
+    let out: Vec<thocky_core.KeyDef> = []
+    for code in codes {
+        for d in all {
+            if d.code == code {
+                out.push(d.clone())
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn draw_shortcuts_view(s: AppState, mut v: ui.View<Msg>, c: Palette, compact: bool) {
+    let edit_codes: [u16; 8] = [0x0106u16, 0x0119u16, 0x011Bu16, 0x011Du16, 0x011Cu16, 0x0104u16, 0x0116u16, 0x0109u16]
+    let browser_codes: [u16; 7] = [0x0117u16, 0x011Au16, 0x0317u16, 0x032Bu16, 0x012Bu16, 0x0450u16, 0x044Fu16]
+    let system_codes: [u16; 5] = [0x042Bu16, 0x080Fu16, 0x0313u16, 0x0135u16, 0x0310u16]
+
+    if compact {
+        v.col("sc-compact", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+            v.row("sc-pills", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                for grp in ShortcutGroup.all() {
+                    let active = s.shortcut_group == grp
+                    let st = pill_btn_style(
+                        mut v,
+                        if active { c.accent_dim } else { c.surface_alt },
+                        c.keycap_hover,
+                        if active { c.accent } else { c.border },
+                        c.accent,
+                        if active { c.accent } else { c.text },
+                        13.0,
+                        ui.FACE_SEMIBOLD,
+                        8.0,
+                    )
+                    v.button_box("sc-group-${grp.label()}", grp.label(), .Fill, .Fixed { pt: 40.0 }, st, Msg.SelectShortcutGroup { group: grp })
+                }
+            }
+            let defs = match s.shortcut_group {
+                .Edit => shortcut_defs_for_codes(edit_codes)
+                .Browser => shortcut_defs_for_codes(browser_codes)
+                .System => shortcut_defs_for_codes(system_codes)
+            }
+            let tracks: [ui.GridTrack; 4] = [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)]
+            v.grid("sc-grid", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, tracks) { mut v =>
+                let i: u64 = 0
+                for def in defs {
+                    draw_key_tile(mut v, "kc-tile-$i", def, s.workspace.show_advanced_labels, true, 60.0, c)
+                    i += 1
+                }
+            }
+        }
+        return
+    }
+
+    v.col("sc-wide", ui.Box { w: .Fill, h: .Hug, gap: 8.0, max_w: 1180.0 }) { mut v =>
+        draw_shortcut_row(mut v, "Edit", shortcut_defs_for_codes(edit_codes), 0, s.workspace.show_advanced_labels, c)
+        draw_shortcut_row(mut v, "Browser", shortcut_defs_for_codes(browser_codes), 8, s.workspace.show_advanced_labels, c)
+        draw_shortcut_row(mut v, "System", shortcut_defs_for_codes(system_codes), 15, s.workspace.show_advanced_labels, c)
+    }
+}
+
+priv fn draw_shortcut_row(
+    mut v: ui.View<Msg>,
+    label: str,
+    defs: Vec<thocky_core.KeyDef>,
+    base_idx: u64,
+    show_qmk: bool,
+    c: Palette,
+) {
+    v.row("sc-row-$label", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+        v.col("sc-lbl-$label", ui.Box { w: .Fixed { pt: 60.0 }, h: .Hug }) { mut v =>
+            let l_st = txt_style(mut v, 12.0, ui.FACE_BOLD, c.muted)
+            v.text("sc-l-$label", label, l_st)
+        }
+        v.row("sc-tiles-$label", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            let i: u64 = 0
+            for def in defs {
+                let idx = base_idx + i
+                draw_key_tile(mut v, "kc-tile-$idx", def, show_qmk, true, 44.0, c)
+                i += 1
+            }
+        }
+    }
+}
+
+priv fn draw_kbd_row(
+    mut v: ui.View<Msg>,
+    row_id: str,
+    items: [(u16, f32)],
+    key_h: f32,
+    c: Palette,
+) {
+    let tracks: Vec<ui.GridTrack> = []
+    for item in items {
+        tracks.push(ui.GridTrack.fr(item.1))
+    }
+    v.grid(row_id, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, tracks) { mut v =>
+        for item in items {
+            let code = item.0
+            if thocky_core.find_key_def_by_code(code) is .Some(def) {
+                let is_mod = (code >= 0x28u16 && code <= 0x2Bu16)
+                    || code == 0x39u16
+                    || (code >= 0x3Au16 && code <= 0x45u16)
+                    || (code >= 0x4Au16 && code <= 0x52u16)
+                    || (code >= 0xE0u16 && code <= 0xE7u16)
+                let display = match code {
+                    0x00E0u16 | 0x00E4u16 => "Ctrl"
+                    0x00E1u16 | 0x00E5u16 => "Shift"
+                    0x00E2u16 | 0x00E6u16 => "Alt"
+                    0x00E3u16 | 0x00E7u16 => if std.os.windows() { "Win" } else { "Super" }
+                    _ => def.label.clone()
+                }
+                let st = pill_btn_style(
+                    mut v,
+                    if is_mod { c.mod_bg } else { c.surface_alt },
+                    c.keycap_hover,
+                    c.border,
+                    c.accent,
+                    if is_mod { c.muted } else { c.text },
+                    11.5,
+                    ui.FACE_SEMIBOLD,
+                    7.0,
+                )
+                v.button_box("kbd-${thocky_core.hex_u16_lower(code)}", display, .Fill, .Fixed { pt: key_h }, st, Msg.PickKeyCode { code })
+            }
+        }
+    }
+}
+
+priv fn draw_qwerty(mut v: ui.View<Msg>, key_h: f32, compact: bool, c: Palette) {
+    let r0: [(u16, f32); 14] = [
+        (0x29u16, 1.1), (0x3Au16, 1.0), (0x3Bu16, 1.0), (0x3Cu16, 1.0), (0x3Du16, 1.0),
+        (0x3Eu16, 1.0), (0x3Fu16, 1.0), (0x40u16, 1.0), (0x41u16, 1.0), (0x42u16, 1.0),
+        (0x43u16, 1.0), (0x44u16, 1.0), (0x45u16, 1.0), (0x4Cu16, 1.25),
+    ]
+    let r1: [(u16, f32); 15] = [
+        (0x35u16, 1.0), (0x1Eu16, 1.0), (0x1Fu16, 1.0), (0x20u16, 1.0), (0x21u16, 1.0),
+        (0x22u16, 1.0), (0x23u16, 1.0), (0x24u16, 1.0), (0x25u16, 1.0), (0x26u16, 1.0),
+        (0x27u16, 1.0), (0x2Du16, 1.0), (0x2Eu16, 1.0), (0x2Au16, 1.8), (0x4Au16, 1.25),
+    ]
+    let r2: [(u16, f32); 15] = [
+        (0x2Bu16, 1.4), (0x14u16, 1.0), (0x1Au16, 1.0), (0x08u16, 1.0), (0x15u16, 1.0),
+        (0x17u16, 1.0), (0x1Cu16, 1.0), (0x18u16, 1.0), (0x0Cu16, 1.0), (0x12u16, 1.0),
+        (0x13u16, 1.0), (0x2Fu16, 1.0), (0x30u16, 1.0), (0x31u16, 1.4), (0x4Du16, 1.25),
+    ]
+    let r3: [(u16, f32); 14] = [
+        (0x39u16, 1.7), (0x04u16, 1.0), (0x16u16, 1.0), (0x07u16, 1.0), (0x09u16, 1.0),
+        (0x0Au16, 1.0), (0x0Bu16, 1.0), (0x0Du16, 1.0), (0x0Eu16, 1.0), (0x0Fu16, 1.0),
+        (0x33u16, 1.0), (0x34u16, 1.0), (0x28u16, 2.1), (0x4Bu16, 1.25),
+    ]
+    let r4: [(u16, f32); 13] = [
+        (0xE1u16, 2.1), (0x1Du16, 1.0), (0x1Bu16, 1.0), (0x06u16, 1.0), (0x19u16, 1.0),
+        (0x05u16, 1.0), (0x11u16, 1.0), (0x10u16, 1.0), (0x36u16, 1.0), (0x37u16, 1.0),
+        (0x38u16, 1.0), (0x52u16, 1.25), (0x4Eu16, 1.25),
+    ]
+    let r5: [(u16, f32); 9] = [
+        (0xE0u16, 1.25), (0xE3u16, 1.25), (0xE2u16, 1.25), (0x2Cu16, 4.8),
+        (0xE6u16, 1.2), (0xE4u16, 1.2), (0x50u16, 1.0), (0x51u16, 1.0), (0x4Fu16, 1.0),
+    ]
+
+    v.col("kbd-qwerty", ui.Box { w: .Fill, h: .Hug, max_w: 860.0, gap: if compact { 3.0 } else { 5.0 } }) { mut v =>
+        draw_kbd_row(mut v, "kbd-r0", r0, key_h, c)
+        draw_kbd_row(mut v, "kbd-r1", r1, key_h, c)
+        draw_kbd_row(mut v, "kbd-r2", r2, key_h, c)
+        draw_kbd_row(mut v, "kbd-r3", r3, key_h, c)
+        draw_kbd_row(mut v, "kbd-r4", r4, key_h, c)
+        v.row("kbd-r5-wrap", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            draw_kbd_row(mut v, "kbd-r5", r5, key_h, c)
+            action_btn(mut v, "btn-kbd-extra", "Numpad & F13+", false, false, key_h, c, Msg.ToggleKeyboardExtra)
+        }
+    }
+}
+
+priv fn draw_keyboard_view(s: AppState, mut v: ui.View<Msg>, c: Palette, width: f32, compact: bool) {
+    if s.keyboard_extra {
+        let extra_codes: [u16; 19] = [
+            0x005Fu16, 0x0060u16, 0x0061u16, 0x005Cu16, 0x005Du16, 0x005Eu16, 0x0059u16, 0x005Au16, 0x005Bu16, 0x0062u16,
+            0x0058u16, 0x0068u16, 0x0069u16, 0x006Au16, 0x006Bu16, 0x0046u16, 0x0049u16, 0x00E5u16, 0x00E7u16,
+        ]
+        v.col("kbd-extra-col", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            action_btn(mut v, "btn-kbd-extra", "← Main keyboard", false, false, 32.0, c, Msg.ToggleKeyboardExtra)
+            let cols: u64 = if compact { 5 } else { 10 }
+            let tracks: Vec<ui.GridTrack> = []
+            let ci: u64 = 0
+            while ci < cols {
+                tracks.push(ui.GridTrack.fr(1.0))
+                ci += 1
+            }
+            v.grid("kbd-extra-grid", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, tracks) { mut v =>
+                let i: u64 = 0
+                for code in extra_codes {
+                    if thocky_core.find_key_def_by_code(code) is .Some(def) {
+                        draw_key_tile(mut v, "kbd-extra-$i", def, s.workspace.show_advanced_labels, false, 44.0, c)
+                    }
+                    i += 1
+                }
+            }
+        }
+        return
+    }
+
+    let key_h: f32 = if compact { 30.0 } else { 37.0 }
+    if width < 820.0 {
+        v.col("kbd-and-mouse-col", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            draw_qwerty(mut v, key_h, compact, c)
+            draw_mouse_strip(mut v, c)
+        }
+    } else {
+        v.row("kbd-and-mouse-row", ui.Box { w: .Fill, h: .Hug, max_w: 1040.0, gap: 16.0, align: .Center, justify: .Center }) { mut v =>
+            draw_qwerty(mut v, key_h, compact, c)
+            draw_mouse_diagram(mut v, c)
+        }
+    }
+}
+
+priv fn draw_mouse_strip(mut v: ui.View<Msg>, c: Palette) {
+    let strip_st = v.style(ui.Style {
+        bg: .Some(c.chassis)
+        border: .Some(c.border_strong)
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.xy(8.0, 6.0)
+    })
+    v.row("mouse-strip", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center, style: strip_st }) { mut v =>
+        let l_st = txt_style(mut v, 11.0, ui.FACE_BOLD, c.muted)
+        v.text("mouse-lbl", "Mouse", l_st)
+        let b_st = pill_btn_style(mut v, c.surface_alt, c.keycap_hover, c.border, c.accent, c.text, 11.5, ui.FACE_SEMIBOLD, 7.0)
+        let s_st = pill_btn_style(mut v, c.mod_bg, c.keycap_hover, c.border, c.accent, c.accent, 11.5, ui.FACE_SEMIBOLD, 7.0)
+        let m_st = pill_btn_style(mut v, c.mod_bg, c.keycap_hover, c.border, c.accent, c.muted, 11.5, ui.FACE_SEMIBOLD, 7.0)
+        v.button_box("mouse-00d1", "L", .Fill, .Fixed { pt: 36.0 }, b_st, Msg.PickKeyCode { code: 0x00D1u16 })
+        v.button_box("mouse-00d3", "M", .Fill, .Fixed { pt: 36.0 }, b_st, Msg.PickKeyCode { code: 0x00D3u16 })
+        v.button_box("mouse-00d2", "R", .Fill, .Fixed { pt: 36.0 }, b_st, Msg.PickKeyCode { code: 0x00D2u16 })
+        v.button_box("mouse-00d9", "Scroll ↑", .Fill, .Fixed { pt: 36.0 }, s_st, Msg.PickKeyCode { code: 0x00D9u16 })
+        v.button_box("mouse-00da", "Scroll ↓", .Fill, .Fixed { pt: 36.0 }, s_st, Msg.PickKeyCode { code: 0x00DAu16 })
+        v.button_box("mouse-00cf", "←", .Fill, .Fixed { pt: 36.0 }, m_st, Msg.PickKeyCode { code: 0x00CFu16 })
+        v.button_box("mouse-00cd", "↑", .Fill, .Fixed { pt: 36.0 }, m_st, Msg.PickKeyCode { code: 0x00CDu16 })
+        v.button_box("mouse-00ce", "↓", .Fill, .Fixed { pt: 36.0 }, m_st, Msg.PickKeyCode { code: 0x00CEu16 })
+        v.button_box("mouse-00d0", "→", .Fill, .Fixed { pt: 36.0 }, m_st, Msg.PickKeyCode { code: 0x00D0u16 })
+    }
+}
+
+priv fn draw_mouse_diagram(mut v: ui.View<Msg>, c: Palette) {
+    let body_st = v.style(ui.Style {
+        bg: .Some(c.chassis)
+        border: .Some(c.border_strong)
+        border_w: 1.5
+        radii: .Some(ui.CornerRadii { tl: 40.0, tr: 40.0, br: 46.0, bl: 46.0 })
+        pad: ui.Insets.xy(7.0, 8.0)
+    })
+    v.col("mouse-diagram", ui.Box { w: .Fixed { pt: 136.0 }, h: .Fixed { pt: 222.0 }, gap: 8.0, style: body_st }) { mut v =>
+        let b_st = pill_btn_style(mut v, c.surface_alt, c.keycap_hover, c.border, c.accent, c.text, 11.5, ui.FACE_BOLD, 10.0)
+        let w_st = pill_btn_style(mut v, c.mod_bg, c.keycap_hover, c.border, c.accent, c.accent, 11.0, ui.FACE_BOLD, 8.0)
+        let d_st = pill_btn_style(mut v, c.mod_bg, c.keycap_hover, c.border, c.accent, c.muted, 11.0, ui.FACE_BOLD, 6.0)
+
+        v.row("mouse-top", ui.Box { w: .Fill, h: .Fixed { pt: 100.0 }, gap: 4.0 }) { mut v =>
+            v.button_box("mouse-00d1", "L", .Fill, .Fill, b_st, Msg.PickKeyCode { code: 0x00D1u16 })
+            v.col("mouse-wheel", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fill, gap: 4.0 }) { mut v =>
+                v.button_box("mouse-00d9", "↑", .Fill, .Fill, w_st, Msg.PickKeyCode { code: 0x00D9u16 })
+                v.button_box("mouse-00d3", "M", .Fill, .Fill, b_st, Msg.PickKeyCode { code: 0x00D3u16 })
+                v.button_box("mouse-00da", "↓", .Fill, .Fill, w_st, Msg.PickKeyCode { code: 0x00DAu16 })
+            }
+            v.button_box("mouse-00d2", "R", .Fill, .Fill, b_st, Msg.PickKeyCode { code: 0x00D2u16 })
+        }
+
+        let div_st = v.style(ui.Style { bg: .Some(c.border) })
+        v.rect("mouse-div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+
+        v.col("mouse-dpad", ui.Box { w: .Fill, h: .Fill, gap: 4.0, align: .Center, justify: .Center }) { mut v =>
+            v.button_box("mouse-00cd", "↑", .Fixed { pt: 28.0 }, .Fixed { pt: 24.0 }, d_st, Msg.PickKeyCode { code: 0x00CDu16 })
+            v.row("mouse-dpad-mid", ui.Box { w: .Hug, h: .Hug, gap: 16.0, align: .Center }) { mut v =>
+                v.button_box("mouse-00cf", "←", .Fixed { pt: 28.0 }, .Fixed { pt: 24.0 }, d_st, Msg.PickKeyCode { code: 0x00CFu16 })
+                v.button_box("mouse-00d0", "→", .Fixed { pt: 28.0 }, .Fixed { pt: 24.0 }, d_st, Msg.PickKeyCode { code: 0x00D0u16 })
+            }
+            v.button_box("mouse-00ce", "↓", .Fixed { pt: 28.0 }, .Fixed { pt: 24.0 }, d_st, Msg.PickKeyCode { code: 0x00CEu16 })
+        }
+    }
+}
+
+priv fn draw_media_view(s: AppState, mut v: ui.View<Msg>, c: Palette, compact: bool) {
+    let cols: u64 = if compact { 4 } else { 6 }
+    let tracks: Vec<ui.GridTrack> = []
+    let ci: u64 = 0
+    while ci < cols {
+        tracks.push(ui.GridTrack.fr(1.0))
+        ci += 1
+    }
+    v.grid("media-grid", ui.Box { w: .Fill, h: .Hug, max_w: 880.0, gap: 8.0 }, tracks) { mut v =>
+        let i: u64 = 0
+        for def in move thocky_core.media_keys() {
+            draw_key_tile(mut v, "media-tile-$i", def, s.workspace.show_advanced_labels, false, 48.0, c)
+            i += 1
+        }
+    }
+}
+
+priv fn draw_pad_macros_view(s: AppState, mut v: ui.View<Msg>, c: Palette, compact: bool) {
+    let l_cols: u64 = if compact { 4 } else { 7 }
+    let l_tracks: Vec<ui.GridTrack> = []
+    let i: u64 = 0
+    while i < l_cols {
+        l_tracks.push(ui.GridTrack.fr(1.0))
+        i += 1
+    }
+    let m_tracks: [ui.GridTrack; 4] = [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)]
+    let sp_cols: u64 = if compact { 3 } else { 5 }
+    let sp_tracks: Vec<ui.GridTrack> = []
+    let si: u64 = 0
+    while si < sp_cols {
+        sp_tracks.push(ui.GridTrack.fr(1.0))
+        si += 1
+    }
+
+    let h_st = txt_style(mut v, 12.0, ui.FACE_BOLD, c.muted)
+    if compact {
+        v.col("pad-macros-view", ui.Box { w: .Fill, h: .Hug, max_w: 1180.0, gap: 8.0 }) { mut v =>
+            v.text("pm-layers-h", "Layers", h_st)
+            v.grid("layers-grid", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, l_tracks) { mut v =>
+                let idx: u64 = 0
+                for def in move thocky_core.layer_keys() {
+                    draw_key_tile(mut v, "layer-tile-$idx", def, s.workspace.show_advanced_labels, false, 42.0, c)
+                    idx += 1
+                }
+            }
+            v.text("pm-macros-h", "Macros", h_st)
+            v.grid("macros-grid", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, m_tracks) { mut v =>
+                let idx: u64 = 0
+                for def in move thocky_core.macro_keys() {
+                    let named = def.clone()
+                    if idx < s.workspace.via_macros.len() && !s.workspace.via_macros[idx].name.trim().is_empty() {
+                        named.label = s.workspace.via_macros[idx].name.trim()
+                    }
+                    draw_key_tile(mut v, "macro-tile-$idx", named, s.workspace.show_advanced_labels, false, 40.0, c)
+                    idx += 1
+                }
+            }
+            v.text("pm-special-h", "Board", h_st)
+            v.grid("special-grid", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, sp_tracks) { mut v =>
+                let idx: u64 = 0
+                for def in move thocky_core.special_keys() {
+                    draw_key_tile(mut v, "special-tile-$idx", def, s.workspace.show_advanced_labels, false, 42.0, c)
+                    idx += 1
+                }
+            }
+        }
+    } else {
+        let split_tracks: [ui.GridTrack; 2] = [ui.GridTrack.fr(1.1), ui.GridTrack.fr(1.0)]
+        v.grid("pad-macros-view", ui.Box { w: .Fill, h: .Hug, max_w: 1180.0, gap: 12.0 }, split_tracks) { mut v =>
+            v.col("pm-left-col", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                v.text("pm-layers-h", "Layers", h_st)
+                v.grid("layers-grid", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, l_tracks) { mut v =>
+                    let idx: u64 = 0
+                    for def in move thocky_core.layer_keys() {
+                        draw_key_tile(mut v, "layer-tile-$idx", def, s.workspace.show_advanced_labels, false, 42.0, c)
+                        idx += 1
+                    }
+                }
+                v.grid("special-grid", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, sp_tracks) { mut v =>
+                    let idx: u64 = 0
+                    for def in move thocky_core.special_keys() {
+                        draw_key_tile(mut v, "special-tile-$idx", def, s.workspace.show_advanced_labels, false, 42.0, c)
+                        idx += 1
+                    }
+                }
+            }
+            v.col("pm-right-col", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                v.text("pm-macros-h", "Macros", h_st)
+                v.grid("macros-grid", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, m_tracks) { mut v =>
+                    let idx: u64 = 0
+                    for def in move thocky_core.macro_keys() {
+                        let named = def.clone()
+                        if idx < s.workspace.via_macros.len() && !s.workspace.via_macros[idx].name.trim().is_empty() {
+                            named.label = s.workspace.via_macros[idx].name.trim()
+                        }
+                        draw_key_tile(mut v, "macro-tile-$idx", named, s.workspace.show_advanced_labels, false, 40.0, c)
+                        idx += 1
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── Dialogs (App Gesture Mode, Settings, Devices) & Toasts ──────────────
+
+priv fn draw_modal_dialog(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    panel_w: f32,
+    c: Palette,
+    move on_close: Msg,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.58))
+    })
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, style: scrim_st }) { mut v =>
+        let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st })
+        v.on_click(on_close.clone())
+        v.decorative()
+
+        v.col("center", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(20.0) }) { mut v =>
+            v.spacer("top", .Fixed { pt: 0.0 }, .Fill)
+            v.row("middle", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                v.spacer("left", .Fill, .Fixed { pt: 0.0 })
+                let panel_st = v.style(ui.Style {
+                    overlay: true
+                    blocks_input: true
+                    bg: .Some(c.surface)
+                    border: .Some(c.border_strong)
+                    border_w: 1.0
+                    radius: 14.0
+                    pad: ui.Insets.all(20.0)
+                    shadow_blur: 28.0
+                    shadow_dy: 10.0
+                    shadow_alpha: 0.55
+                })
+                v.col("panel", ui.Box { w: .Fixed { pt: panel_w }, h: .Hug, gap: 14.0, style: panel_st }) { mut v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, on_close.clone())
+                    let title_st = txt_style(mut v, 16.5, ui.FACE_BOLD, c.text)
+                    v.text("title", title, title_st)
+                    body(mut v)
+                }
+                v.spacer("right", .Fill, .Fixed { pt: 0.0 })
+            }
+            v.spacer("bottom", .Fixed { pt: 0.0 }, .Fill)
+        }
+    }
+}
+
+priv fn draw_app_gesture_body(candidate: thocky_core.KeyEntry, mut v: ui.View<Msg>, c: Palette) {
+    let explanation = if candidate.tap.is_empty() {
+        "No tap is assigned. To keep a tap on the pad, cancel and set Tap first."
+    } else {
+        "Pad keeps sending ${candidate.tap.label}. Double tap runs it twice before the extra gesture fires."
+    }
+    v.col("agd-body", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+        let sub_st = txt_style(mut v, 12.5, ui.FACE_MEDIUM, c.muted)
+        let agd_note = if std.os.windows() {
+            "This board needs Thocky (built-in Windows input) for this gesture."
+        } else {
+            "This board needs Thocky (built-in /dev/uinput) for this gesture."
+        }
+        v.text("agd-sub", agd_note, sub_st)
+        let exp_st = txt_style(mut v, 13.5, ui.FACE_MEDIUM, c.text)
+        v.text("agd-exp", explanation, exp_st)
+        action_btn(mut v, "keep-onboard", "Keep tap on pad", true, candidate.tap.is_empty(), 44.0, c, Msg.ChooseAppMode { mode: .KeepTap })
+        let app_st = txt_style(mut v, 13.0, ui.FACE_MEDIUM, c.muted)
+        v.text("agd-app-note", "Only the chosen gesture fires. The key stays blank when Thocky is closed.", app_st)
+        action_btn(mut v, "app-only", "App only", false, false, 44.0, c, Msg.ChooseAppMode { mode: .AppOnly })
+        action_btn(mut v, "cancel-gesture", "Cancel", false, false, 40.0, c, Msg.CancelPendingBinding)
+    }
+}
+
+priv fn draw_app_gesture_dialog(candidate: thocky_core.KeyEntry, mut v: ui.View<Msg>, c: Palette) {
+    draw_modal_dialog(
+        mut v,
+        "app-gesture-dialog",
+        "Run extra gesture in Thocky?",
+        460.0,
+        c,
+        Msg.CancelPendingBinding,
+    ) { mut v =>
+        draw_app_gesture_body(candidate, mut v, c)
+    }
+}
+
+priv fn draw_settings_body(s: AppState, mut v: ui.View<Msg>, c: Palette) {
+    let layouts = thocky_core.hardware_layouts()
+    let layout_names: Vec<str> = []
+    let sel_idx: u64 = 0
+    let li: u64 = 0
+    for l in layouts {
+        layout_names.push(l.short_name.clone())
+        if l.id == s.workspace.layout_id {
+            sel_idx = li
+        }
+        li += 1
+    }
+
+    v.col("set-body", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+        let row_st = v.style(ui.Style {
+            bg: .Some(c.chassis)
+            border: .Some(c.border)
+            border_w: 1.0
+            radius: 10.0
+            pad: ui.Insets.xy(12.0, 10.0)
+        })
+        v.row("set-layout-row", ui.Box { w: .Fill, h: .Hug, align: .Center, style: row_st }) { mut v =>
+            let l_st = txt_style(mut v, 13.5, ui.FACE_SEMIBOLD, c.text)
+            v.text("set-layout-lbl", "Board layout", l_st)
+            v.spacer("set-l-sp", .Fill, .Fixed { pt: 1.0 })
+            ui.kit.select(
+                mut v,
+                "layout-select",
+                "Layout",
+                layout_names,
+                .Some(sel_idx),
+                s.open_popup == .Some(.LayoutSelect),
+                .Dark,
+                Msg.TogglePopup { id: .LayoutSelect },
+            ) { idx => Msg.SetLayout { idx } }
+        }
+
+        v.row("set-autohide-row", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: row_st }) { mut v =>
+            v.col("set-ah-txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                let t_st = txt_style(mut v, 13.5, ui.FACE_SEMIBOLD, c.text)
+                v.text("set-ah-t", "Auto-hide action picker", t_st)
+                let d_st = txt_style(mut v, 12.0, ui.FACE_REGULAR, c.muted)
+                v.text("set-ah-d", "Hides after you pick a key. Opens when you ask.", d_st)
+            }
+            action_btn(mut v, "settings-toggle-autohide", if s.workspace.dock_auto_hide { "On" } else { "Off" }, s.workspace.dock_auto_hide, false, 38.0, c, Msg.ToggleDockAutoHide)
+        }
+
+        v.row("set-adv-row", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: row_st }) { mut v =>
+            v.col("set-adv-txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                let t_st = txt_style(mut v, 13.5, ui.FACE_SEMIBOLD, c.text)
+                v.text("set-adv-t", "Show QMK codes & pins", t_st)
+                let d_st = txt_style(mut v, 12.0, ui.FACE_REGULAR, c.muted)
+                v.text("set-adv-d", "Shows technical names like KC_A and matrix pins.", d_st)
+            }
+            action_btn(mut v, "settings-toggle-advanced", if s.workspace.show_advanced_labels { "On" } else { "Off" }, s.workspace.show_advanced_labels, false, 38.0, c, Msg.ToggleAdvancedLabels)
+        }
+
+        // Profile Export / Import (.json)
+        let pfld_st = v.style(ui.Style {
+            bg: .Some(c.surface)
+            border: .Some(c.border_strong)
+            border_w: 1.0
+            color: .Some(c.text)
+            radius: 8.0
+            pad: ui.Insets.xy(10.0, 6.0)
+        })
+        v.col("set-profile-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: row_st }) { mut v =>
+            let pt_st = txt_style(mut v, 13.0, ui.FACE_SEMIBOLD, c.text)
+            v.text("set-prof-lbl", "Profile backup (.json)", pt_st)
+            v.row("set-prof-ctrls", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.field(
+                    "input-profile-path",
+                    "thocky-profile.json",
+                    s.profile_path_text,
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: pfld_st },
+                ) { move text => Msg.SetProfilePath { text: move text } }
+                action_btn(mut v, "btn-export-profile", "Export", false, false, 36.0, c, Msg.ExportProfile)
+                action_btn(mut v, "btn-import-profile", "Import", false, false, 36.0, c, Msg.ImportProfile)
+            }
+        }
+
+        // Zero-dependency Login Autostart toggle (Windows Registry Run / Linux XDG)
+        v.row("set-autostart-row", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: row_st }) { mut v =>
+            v.col("set-as-txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                let t_st = txt_style(mut v, 13.5, ui.FACE_SEMIBOLD, c.text)
+                v.text("set-as-t", "Run gestures on login", t_st)
+                let d_st = txt_style(mut v, 12.0, ui.FACE_REGULAR, c.muted)
+                let as_desc = if std.os.windows() {
+                    "Starts background gestures automatically on Windows login."
+                } else {
+                    "Starts background gestures automatically (zero systemd needed)."
+                }
+                v.text("set-as-d", as_desc, d_st)
+            }
+            action_btn(
+                mut v,
+                "settings-toggle-autostart",
+                if s.system_health.autostart_enabled { "On" } else { "Off" },
+                s.system_health.autostart_enabled,
+                false,
+                38.0,
+                c,
+                Msg.ToggleAutostart,
+            )
+        }
+
+        // Host Input & Background Daemon Health
+        let in_ok = s.system_health.uinput_accessible || s.system_health.ydotool_socket_ready
+        let svc_lbl = if s.system_health.daemon_service_active {
+            "Background daemon: Running"
+        } else if s.system_health.daemon_service_installed {
+            "Background daemon: Installed (stopped)"
+        } else {
+            "Background daemon: Not installed"
+        }
+        v.col("set-health-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: row_st }) { mut v =>
+            let hl_st = txt_style(mut v, 13.0, ui.FACE_SEMIBOLD, c.text)
+            let health_title = if std.os.windows() {
+                "Windows host gestures & daemon"
+            } else {
+                "Linux host gestures & daemon"
+            }
+            v.text("set-health-lbl", health_title, hl_st)
+            let in_st = txt_style(mut v, 12.0, ui.FACE_MONO, if in_ok { c.emerald } else { c.amber })
+            v.text("set-health-in", "Input: ${s.system_health.input_summary()}", in_st)
+            let sv_st = txt_style(mut v, 12.0, ui.FACE_MONO, if s.system_health.daemon_service_active { c.emerald } else { c.muted })
+            v.text("set-health-svc", svc_lbl, sv_st)
+            v.row("set-health-btns", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                let daemon_btn_lbl = if std.os.windows() {
+                    if s.system_health.daemon_service_active { "Daemon running" } else { "Start & enable daemon" }
+                } else {
+                    "Install daemon"
+                }
+                action_btn(
+                    mut v,
+                    "btn-install-daemon",
+                    daemon_btn_lbl,
+                    false,
+                    std.os.windows() && s.system_health.daemon_service_active,
+                    36.0,
+                    c,
+                    Msg.InstallSystemdDaemon,
+                )
+                ghost_btn(mut v, "btn-copy-debug", "Copy debug report", false, 36.0, c, Msg.CopyDebugReport)
+            }
+        }
+
+        // App Version & One-Click Updates
+        v.row("set-update-row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: row_st }) { mut v =>
+            v.col("set-upd-txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                let t_st = txt_style(mut v, 13.0, ui.FACE_SEMIBOLD, c.text)
+                v.text("set-upd-t", "Thocky v${thocky_core.APP_VERSION}", t_st)
+                let s_st = txt_style(mut v, 11.5, ui.FACE_MONO, if s.available_update.is_some() { c.emerald } else { c.muted })
+                v.text("set-upd-s", s.update_status_text, s_st)
+            }
+            if s.available_update is .Some(rel) {
+                action_btn(
+                    mut v,
+                    "btn-settings-install-update",
+                    if s.update_in_progress { "Updating…" } else { "⬇ Update ${rel.tag_name}" },
+                    true,
+                    s.update_in_progress,
+                    36.0,
+                    c,
+                    Msg.InstallUpdate,
+                )
+            } else {
+                ghost_btn(mut v, "btn-settings-check-update", "Check updates", false, 36.0, c, Msg.CheckForUpdates)
+            }
+        }
+
+        v.row("set-tools", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            action_btn(mut v, "set-open-dev", "Devices…", false, false, 40.0, c, Msg.OpenDevices)
+            let sync_lbl = match s.connection {
+                .Via { .. } => "Re-read board"
+                .Offline => "Scan USB"
+            }
+            action_btn(mut v, "btn-primary-sync", sync_lbl, false, false, 40.0, c, Msg.PrimarySyncAction)
+        }
+
+        action_btn(mut v, "set-done", "Done", true, false, 42.0, c, Msg.CloseSettings)
+    }
+}
+
+priv fn draw_settings_dialog(s: AppState, mut v: ui.View<Msg>, c: Palette) {
+    draw_modal_dialog(mut v, "settings-dialog", "Settings", 500.0, c, Msg.CloseSettings) { mut v =>
+        draw_settings_body(s, mut v, c)
+    }
+}
+
+priv fn format_hid_device_subtitle(dev: thocky_core.ViaHidDevice) -> str {
+    let badge = if dev.accessible {
+        "Ready"
+    } else if std.os.windows() {
+        "In use"
+    } else {
+        "Needs permission"
+    }
+    let lower_path = std.text.lower(dev.path)
+    if lower_path.starts_with("\\\\?\\hid") || lower_path.starts_with("\\\\.\\hid") {
+        let iface = if dev.is_via_raw_hid { "VIA Raw HID" } else { "USB HID" }
+        "$badge · $iface · ${dev.vid_pid_hex()}"
+    } else {
+        "$badge · ${truncate_chars(dev.path, 32)} · ${dev.vid_pid_hex()}"
+    }
+}
+
+priv fn draw_devices_body(s: AppState, mut v: ui.View<Msg>, c: Palette) {
+    v.col("dev-body", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+        let item_st = v.style(ui.Style {
+            bg: .Some(c.chassis)
+            border: .Some(c.border)
+            border_w: 1.0
+            radius: 8.0
+            pad: ui.Insets.xy(10.0, 8.0)
+        })
+
+        if s.last_scan.via_hid_devices.is_empty() {
+            let m_st = txt_style(mut v, 13.0, ui.FACE_REGULAR, c.muted)
+            v.text("dev-no-hid", "No VIA / Vial boards found.", m_st)
+        } else {
+            let i: u64 = 0
+            for dev in s.last_scan.via_hid_devices {
+                let d_path = dev.path.clone()
+                let d_name = dev.name.clone()
+                let d_vid = dev.vid
+                let d_pid = dev.pid
+                let is_acc = dev.accessible
+                let subtitle = format_hid_device_subtitle(dev)
+                v.row("dev-hid-$i", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: item_st }) { mut v =>
+                    v.col("dev-hid-info-$i", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                        let n_st = txt_style(mut v, 13.0, ui.FACE_SEMIBOLD, c.text)
+                        v.text("dev-hid-n-$i", dev.name, n_st)
+                        let p_st = txt_style(mut v, 11.0, ui.FACE_MONO, c.muted)
+                        v.text("dev-hid-p-$i", subtitle, p_st)
+                    }
+                    if is_acc {
+                        action_btn(
+                            mut v,
+                            "btn-connect-hid-$i",
+                            "Connect",
+                            true,
+                            false,
+                            38.0,
+                            c,
+                            Msg.ConnectVia { path: move d_path, name: move d_name, vid: d_vid, pid: d_pid },
+                        )
+                    } else if std.os.windows() {
+                        action_btn(
+                            mut v,
+                            "btn-retry-hid-$i",
+                            "Retry",
+                            false,
+                            false,
+                            38.0,
+                            c,
+                            Msg.RescanDevices,
+                        )
+                    } else {
+                        action_btn(
+                            mut v,
+                            "btn-unlock-hid-$i",
+                            "Allow Access & Connect",
+                            true,
+                            false,
+                            38.0,
+                            c,
+                            Msg.UnlockUdevPkexec,
+                        )
+                    }
+                }
+                i += 1
+            }
+        }
+
+        // Built-in native host input status card
+        let uinput_ready = s.system_health.uinput_accessible
+        v.row("dev-uinput-card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: item_st }) { mut v =>
+            v.col("dev-uinput-info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                let t_st = txt_style(mut v, 12.5, ui.FACE_SEMIBOLD, c.text)
+                v.text("dev-ui-t", "Host gesture input", t_st)
+                let s_st = txt_style(mut v, 11.5, ui.FACE_MONO, if uinput_ready { c.emerald } else { c.amber })
+                v.text("dev-ui-s", s.system_health.input_summary(), s_st)
+            }
+            if !uinput_ready && s.system_health.pkexec_available {
+                action_btn(mut v, "btn-dev-unlock", "Unlock now", false, false, 36.0, c, Msg.UnlockUdevPkexec)
+            }
+        }
+
+        v.row("dev-footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            action_btn(mut v, "btn-rescan", "Rescan", false, false, 40.0, c, Msg.RescanDevices)
+            ghost_btn(mut v, "btn-disconnect", "Disconnect", true, 40.0, c, Msg.DisconnectDevice)
+            v.spacer("dev-f-sp", .Fill, .Fixed { pt: 1.0 })
+            action_btn(mut v, "btn-dev-done", "Done", true, false, 40.0, c, Msg.CloseDevices)
+        }
+    }
+}
+
+priv fn draw_devices_dialog(s: AppState, mut v: ui.View<Msg>, c: Palette) {
+    draw_modal_dialog(mut v, "devices-dialog", "Devices", 520.0, c, Msg.CloseDevices) { mut v =>
+        draw_devices_body(s, mut v, c)
+    }
+}
+
+priv fn draw_packs_body(mut v: ui.View<Msg>, c: Palette) {
+    v.col("packs-body", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+        let sub_st = txt_style(mut v, 12.5, ui.FACE_MEDIUM, c.muted)
+        v.text("packs-sub", "Apply a curated setup to your current layer in one click.", sub_st)
+        let pi: u64 = 0
+        for pack in move thocky_core.starter_packs() {
+            let card_st = v.style(ui.Style {
+                bg: .Some(c.chassis)
+                hover_bg: .Some(c.surface_alt)
+                border: .Some(c.border_strong)
+                hover_border: .Some(c.accent)
+                border_w: 1.0
+                radius: 10.0
+                pad: ui.Insets.xy(12.0, 10.0)
+            })
+            let pid = pack.id.clone()
+            v.col("pack-card-$pi", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: card_st }) { mut v =>
+                v.on_click(Msg.ApplyStarterPack { pack_id: move pid })
+                let t_st = txt_style(mut v, 14.0, ui.FACE_BOLD, c.accent)
+                v.text("pack-t-$pi", pack.name, t_st)
+                let d_st = txt_style(mut v, 12.0, ui.FACE_REGULAR, c.muted)
+                v.text("pack-d-$pi", pack.subtitle, d_st)
+            }
+            pi += 1
+        }
+        action_btn(mut v, "packs-done", "Done", true, false, 40.0, c, Msg.ClosePacks)
+    }
+}
+
+priv fn draw_packs_dialog(mut v: ui.View<Msg>, c: Palette) {
+    draw_modal_dialog(mut v, "packs-dialog", "✦ Starter Packs", 500.0, c, Msg.ClosePacks) { mut v =>
+        draw_packs_body(mut v, c)
+    }
+}
+
+priv fn draw_toasts(s: AppState, mut v: ui.View<Msg>, c: Palette) {
+    v.col("toast-overlay", ui.Box {
+        w: .Fill
+        h: .Fill
+        align: .End
+        justify: .End
+        gap: 8.0
+        pad: ui.Insets.all(16.0)
+        style: v.style(ui.Style { overlay: true, blocks_input: false })
+    }) { mut v =>
+        for t in s.toasts {
+            let dot_col = match t.kind {
+                .Success => c.emerald
+                .Warning => c.amber
+                .Error => c.danger
+                .Info => c.accent
+            }
+            let toast_st = v.style(ui.Style {
+                bg: .Some(c.surface)
+                border: .Some(c.border_strong)
+                border_w: 1.0
+                radius: 10.0
+                pad: ui.Insets.xy(12.0, 8.0)
+                shadow_blur: 18.0
+                shadow_dy: 6.0
+                shadow_alpha: 0.4
+            })
+            let tid = t.id
+            v.row("toast-$tid", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center, style: toast_st }) { mut v =>
+                let d_st = v.style(ui.Style { bg: .Some(dot_col), radius: 4.0 })
+                v.rect("toast-dot-$tid", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: d_st })
+                let m_st = txt_style(mut v, 13.0, ui.FACE_MEDIUM, c.text)
+                v.text("toast-msg-$tid", t.message, m_st)
+                if t.show_undo && s.can_undo_binding() {
+                    action_btn(mut v, "toast-undo-$tid", "Undo", false, false, 30.0, c, Msg.UndoBinding)
+                }
+                ghost_btn(mut v, "toast-close-$tid", "✕", true, 30.0, c, Msg.DismissToast { id: tid })
+            }
+        }
+    }
+}

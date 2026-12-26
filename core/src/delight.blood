@@ -1,0 +1,286 @@
+namespace thocky_core
+
+/// Curated 1-click starter pack for instant board setup.
+pub struct StarterPack {
+    pub id: str
+    pub name: str
+    pub subtitle: str
+    pub single_button_mode: bool
+}
+
+pub fn starter_packs() -> Vec<StarterPack> {
+    [
+        StarterPack {
+            id: "dev"
+            name: "Dev & Git"
+            subtitle: "Copy/Cut/Select All, Paste/Git Status, Undo, Terminal, Cmd Palette"
+            single_button_mode: false
+        },
+        StarterPack {
+            id: "browser"
+            name: "Browser & Reading"
+            subtitle: "Back, Forward, New/Close/Reopen Tab, Prev/Next Tab, Find, Scroll"
+            single_button_mode: false
+        },
+        StarterPack {
+            id: "media"
+            name: "Media & Calls"
+            subtitle: "Play/Pause, Prev/Next Track, Volume, Mute, Mic Mute, OBS Scenes"
+            single_button_mode: false
+        },
+        StarterPack {
+            id: "single-switch"
+            name: "Single-Switch Essentials"
+            subtitle: "Calm 1-button setup: Tap Copy · 2× Paste · Hold Undo · 1+H Enter"
+            single_button_mode: true
+        },
+    ]
+}
+
+/// Apply a curated starter pack to the active layer of `ws` (returns pack display name).
+pub fn apply_starter_pack(mut ws: WorkspaceState, pack_id: str) -> Option<str> {
+    let idx = ws.clamped_layer_idx()
+    if idx >= ws.layers.len() {
+        return .None
+    }
+    let layer = ws.layers[idx].clone()
+    let title = ""
+    if pack_id == "dev" {
+        title = "Dev & Git"
+        layer.name = "Dev & Git"
+        let copy_k = KeyEntry.simple("Copy", 0x0106u16, [])
+        copy_k.double_tap = .Some(GestureAction.new("Cut", 0x011Bu16, []))
+        copy_k.hold = .Some(GestureAction.new("Sel All", 0x0104u16, []))
+        let paste_k = KeyEntry.simple("Paste", 0x0119u16, [])
+        paste_k.double_tap = .Some(GestureAction.new("Git Status", 0x7700u16, []))
+        layer.keys = [
+            KeyEntry.simple("Back", 0x0450u16, []),
+            KeyEntry.simple("Forward", 0x044Fu16, []),
+            KeyEntry.simple("New Tab", 0x0117u16, []),
+            move copy_k,
+            move paste_k,
+            KeyEntry.simple("Undo", 0x011Du16, []),
+            KeyEntry.simple("Cmd Pal", 0x0313u16, []),
+            KeyEntry.simple("Terminal", 0x0135u16, []),
+            KeyEntry.simple("Save", 0x0116u16, []),
+            KeyEntry.simple("Find", 0x0109u16, []),
+            KeyEntry.simple("Redo", 0x011Cu16, []),
+            KeyEntry.simple("Layer 1", 0x5261u16, []),
+        ]
+        ws.single_button_mode = false
+    } else if pack_id == "browser" {
+        title = "Browser & Reading"
+        layer.name = "Browser"
+        layer.keys = [
+            KeyEntry.simple("Back", 0x0450u16, []),
+            KeyEntry.simple("Forward", 0x044Fu16, []),
+            KeyEntry.simple("New Tab", 0x0117u16, []),
+            KeyEntry.simple("Prev Tab", 0x032Bu16, []),
+            KeyEntry.simple("Next Tab", 0x012Bu16, []),
+            KeyEntry.simple("Close Tab", 0x011Au16, []),
+            KeyEntry.simple("Reopen", 0x0317u16, []),
+            KeyEntry.simple("Find", 0x0109u16, []),
+            KeyEntry.simple("Copy", 0x0106u16, []),
+            KeyEntry.simple("Scroll ↑", 0x00D9u16, []),
+            KeyEntry.simple("Paste", 0x0119u16, []),
+            KeyEntry.simple("Scroll ↓", 0x00DAu16, []),
+        ]
+        layer.encoder = EncoderBindings {
+            cw: KeyEntry.simple("Scroll ↓", 0x00DAu16, [])
+            ccw: KeyEntry.simple("Scroll ↑", 0x00D9u16, [])
+            press: KeyEntry.simple("Mid Click", 0x00D3u16, [])
+        }
+        ws.single_button_mode = false
+    } else if pack_id == "media" {
+        title = "Media & Calls"
+        layer.name = "Media & Calls"
+        layer.keys = [
+            KeyEntry.simple("Prev", 0x00ACu16, []),
+            KeyEntry.simple("Play/Pause", 0x00AEu16, []),
+            KeyEntry.simple("Next", 0x00ABu16, []),
+            KeyEntry.simple("Vol −", 0x00AAu16, []),
+            KeyEntry.simple("Mute", 0x00A8u16, []),
+            KeyEntry.simple("Vol +", 0x00A9u16, []),
+            KeyEntry.simple("Mic Mute", 0x0310u16, []),
+            KeyEntry.simple("Bright −", 0x00BEu16, []),
+            KeyEntry.simple("Bright +", 0x00BDu16, []),
+            KeyEntry.simple("Scene 1", 0x0068u16, []),
+            KeyEntry.simple("Scene 2", 0x0069u16, []),
+            KeyEntry.simple("Record", 0x006Au16, []),
+        ]
+        layer.encoder = EncoderBindings.default()
+        ws.single_button_mode = false
+    } else if pack_id == "single-switch" {
+        title = "Single-Switch Essentials"
+        layer.name = "Single-Switch"
+        let k0 = KeyEntry.simple("Copy", 0x0106u16, [])
+        k0.double_tap = .Some(GestureAction.new("Paste", 0x0119u16, []))
+        k0.hold = .Some(GestureAction.new("Undo", 0x011Du16, []))
+        k0.tap_hold = .Some(GestureAction.new("Enter", 0x0028u16, []))
+        k0.term_ms = TappingTermMs.clamped(250u16)
+        if !layer.keys.is_empty() {
+            let _ = try { std.Vec.replace(mut layer.keys, 0, move k0)? } catch { std.NotFound {} => KeyEntry.empty() }
+        }
+        ws.single_button_mode = true
+        ws.selected_target = .Key { index: 0 }
+        ws.pinned_target = .Some(.Key { index: 0 })
+    } else {
+        return .None
+    }
+
+    let dummy = Layer { id: "", filename: "", name: "", keys: [], encoder: EncoderBindings.default() }
+    let _ = try { std.Vec.replace(mut ws.layers, idx, move layer)? } catch { std.NotFound {} => dummy }
+    .Some(move title)
+}
+
+/// Produce a calm, plain-English summary of everything bound to a key (zero QMK jargon).
+pub fn describe_entry_story(entry: KeyEntry) -> str {
+    let parts: Vec<str> = []
+    if !entry.tap.is_empty() {
+        let lbl = if entry.tap.label.is_empty() { lookup_by_qmk_code(entry.tap.qmk_code).label } else { entry.tap.label.clone() }
+        parts.push("Tap sends $lbl")
+    }
+    if entry.double_tap is .Some(g) {
+        let lbl = if g.label.is_empty() { lookup_by_qmk_code(g.qmk_code).label } else { g.label.clone() }
+        parts.push("Double tap sends $lbl")
+    }
+    if entry.hold is .Some(g) {
+        let lbl = if g.label.is_empty() { lookup_by_qmk_code(g.qmk_code).label } else { g.label.clone() }
+        parts.push("Hold sends $lbl (${entry.term_ms.as_u16()} ms)")
+    }
+    if entry.tap_hold is .Some(g) {
+        let lbl = if g.label.is_empty() { lookup_by_qmk_code(g.qmk_code).label } else { g.label.clone() }
+        parts.push("Tap + Hold sends $lbl")
+    }
+    if parts.is_empty() {
+        "Nothing assigned yet — press any key or pick an action below."
+    } else {
+        std.text.join(parts, " · ")
+    }
+}
+
+/// Detect whether binding `assigned_code` (`TO(n)` or `TG(n)` where `n > 0`) could trap the user
+/// on layer `n` because layer `n` has no key that returns to Layer 0 (`TO(0)`, `TG(n)`, or `KC_TRNS`).
+pub fn find_layer_trap_target(ws: WorkspaceState, assigned_code: u16) -> Option<u64> {
+    let target_layer: Option<u64> = if assigned_code >= 0x5201u16 && assigned_code <= 0x520Fu16 {
+        .Some((assigned_code - 0x5200u16).to_u64())
+    } else if assigned_code >= 0x5261u16 && assigned_code <= 0x526Fu16 {
+        .Some((assigned_code - 0x5260u16).to_u64())
+    } else {
+        .None
+    }
+    let .Some(dest) = target_layer else { return .None }
+    if dest >= ws.layers.len() {
+        return .None
+    }
+    let layer = ws.layers[dest]
+    let tg_same = 0x5260u16 + dest.to_u16()
+    for k in layer.keys {
+        let c = k.tap.qmk_code
+        if c == 0x5200u16 || c == tg_same || c == 0x0001u16 {
+            return .None
+        }
+    }
+    .Some(dest)
+}
+
+/// Add a `TO(0)` ("Back to Layer 0") escape key to the first empty key (or last key) of `layer_idx`.
+/// Returns the key index that was updated so the caller can sync it to hardware.
+pub fn add_layer_return_key(mut ws: WorkspaceState, layer_idx: u64) -> Option<u64> {
+    if layer_idx >= ws.layers.len() {
+        return .None
+    }
+    let layout = ws.layout()
+    let total = layout.rows * layout.cols
+    let layer = ws.layers[layer_idx]
+    let slot: u64 = if total > 0 { total - 1 } else { 0 }
+    let i: u64 = 0
+    while i < total && i < layer.keys.len() {
+        if layer.keys[i].tap.is_empty() {
+            slot = i
+            break
+        }
+        i += 1
+    }
+    let back_entry = KeyEntry.simple("Layer 0", 0x5200u16, [])
+    ws.set_entry_at(layer_idx, SelectedTarget.Key { index: slot }, move back_entry)
+    .Some(slot)
+}
+
+priv fn escape_svg_text(s: str) -> str {
+    let a = s.replace("&", "&amp;")
+    let b = a.replace("<", "&lt;")
+    let c = b.replace(">", "&gt;")
+    c.replace("\"", "&quot;")
+}
+
+/// Generate a crisp, printable Hardware-Studio SVG Keycap Legend Card for the current workspace.
+pub fn generate_legend_svg(ws: WorkspaceState) -> str {
+    let layout = ws.layout()
+    let cols = layout.cols
+    let rows = layout.rows
+    let key_w: u64 = 104
+    let key_h: u64 = 72
+    let gap: u64 = 10
+    let pad: u64 = 24
+    let card_w = pad * 2 + cols * key_w + (cols - 1) * gap
+    let card_h = 84 + rows * key_h + (rows - 1) * gap + pad
+
+    let layer_count = ws.layers.len()
+    let per_row: u64 = if layer_count > 1 { 2 } else { 1 }
+    let grid_rows = (layer_count + per_row - 1) / per_row
+    let total_w = 32 + per_row * card_w + (per_row - 1) * 24 + 32
+    let total_h = 88 + grid_rows * card_h + (grid_rows - 1) * 24 + 32
+
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"$total_w\" height=\"$total_h\" viewBox=\"0 0 $total_w $total_h\">\n")
+    out.push_str("<rect width=\"100%\" height=\"100%\" fill=\"#10101b\"/>\n")
+    out.push_str("<text x=\"32\" y=\"42\" fill=\"#f7f6ff\" font-family=\"system-ui, sans-serif\" font-size=\"22\" font-weight=\"700\">Thocky Keycap Legend</text>\n")
+    out.push_str("<text x=\"32\" y=\"64\" fill=\"#bcbfd9\" font-family=\"system-ui, sans-serif\" font-size=\"13\">${escape_svg_text(layout.name)} · ${layer_count} layer(s)</text>\n")
+
+    let li: u64 = 0
+    for layer in ws.layers {
+        let gx = li % per_row
+        let gy = li / per_row
+        let ox = 32 + gx * (card_w + 24)
+        let oy = 88 + gy * (card_h + 24)
+        out.push_str("<rect x=\"$ox\" y=\"$oy\" width=\"$card_w\" height=\"$card_h\" rx=\"16\" fill=\"#161628\" stroke=\"#353859\" stroke-width=\"1.5\"/>\n")
+        let title_x = ox + pad
+        let title_y = oy + 32
+        out.push_str("<text x=\"$title_x\" y=\"$title_y\" fill=\"#bba6ff\" font-family=\"system-ui, sans-serif\" font-size=\"15\" font-weight=\"700\">L$li · ${escape_svg_text(layer.name)}</text>\n")
+        if layout.has_encoder {
+            let enc_y = oy + 54
+            let enc_txt = "↺ ${layer.encoder.ccw.display_label()}  ·  ● ${layer.encoder.press.display_label()}  ·  ↻ ${layer.encoder.cw.display_label()}"
+            out.push_str("<text x=\"$title_x\" y=\"$enc_y\" fill=\"#bcbfd9\" font-family=\"monospace\" font-size=\"11\">${escape_svg_text(enc_txt)}</text>\n")
+        }
+
+        let ki: u64 = 0
+        let total_k = rows * cols
+        while ki < total_k {
+            let r = ki / cols
+            let c = ki % cols
+            let kx = ox + pad + c * (key_w + gap)
+            let ky = oy + 72 + r * (key_h + gap)
+            let entry = if ki < layer.keys.len() { layer.keys[ki].clone() } else { KeyEntry.empty() }
+            let lbl = escape_svg_text(entry.display_label())
+            let badges = entry.gesture_badges()
+            let badge_txt = if badges.is_empty() { "" } else { escape_svg_text(std.text.join(badges, " ")) }
+            out.push_str("<rect x=\"$kx\" y=\"$ky\" width=\"$key_w\" height=\"$key_h\" rx=\"10\" fill=\"#2c2e49\" stroke=\"#4b4e78\" stroke-width=\"1\"/>\n")
+            let nx = kx + 8
+            let ny = ky + 17
+            out.push_str("<text x=\"$nx\" y=\"$ny\" fill=\"#9ea3c7\" font-family=\"monospace\" font-size=\"10\">${ki + 1}</text>\n")
+            if !badge_txt.is_empty() {
+                let bx = kx + key_w - 8
+                out.push_str("<text x=\"$bx\" y=\"$ny\" text-anchor=\"end\" fill=\"#62e6c0\" font-family=\"monospace\" font-size=\"9\">$badge_txt</text>\n")
+            }
+            let lx = kx + key_w / 2
+            let ly = ky + 46
+            out.push_str("<text x=\"$lx\" y=\"$ly\" text-anchor=\"middle\" fill=\"#f7f6ff\" font-family=\"system-ui, sans-serif\" font-size=\"13\" font-weight=\"700\">$lbl</text>\n")
+            ki += 1
+        }
+        li += 1
+    }
+
+    out.push_str("</svg>\n")
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}

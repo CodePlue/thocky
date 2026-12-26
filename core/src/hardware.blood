@@ -1,0 +1,1023 @@
+namespace thocky_core
+
+/// Snapshot of all discoverable VIA/Vial & evdev hardware.
+pub struct HardwareScan {
+    pub via_hid_devices: Vec<ViaHidDevice>
+    pub evdev_devices: Vec<EvdevDeviceInfo>
+}
+
+pub fn HardwareScan.empty() -> HardwareScan {
+    HardwareScan {
+        via_hid_devices: []
+        evdev_devices: []
+    }
+}
+
+/// Active connection state exposed to the UI.
+pub enum ConnectionMode {
+    Offline
+    Via { pub info: ViaProbeInfo }
+}
+
+pub fn ConnectionMode.is_vial(c: ConnectionMode) -> bool {
+    match c {
+        .Via { info } => info.is_vial()
+        _ => false
+    }
+}
+
+pub fn ConnectionMode.basic_via_only(c: ConnectionMode) -> bool {
+    match c {
+        .Via { info } => !info.is_vial() || info.tap_dance_count == 0u8
+        _ => false
+    }
+}
+
+pub fn ConnectionMode.is_via_or_vial(c: ConnectionMode) -> bool {
+    c is .Via { .. }
+}
+
+/// Live host-input and daemon health snapshot for Settings & Devices.
+pub struct SystemHealth {
+    pub uinput_accessible: bool
+    pub ydotool_socket_ready: bool
+    pub autostart_enabled: bool
+    pub daemon_service_installed: bool
+    pub daemon_service_active: bool
+    pub pkexec_available: bool
+}
+
+pub fn SystemHealth.unknown() -> SystemHealth {
+    SystemHealth {
+        uinput_accessible: false
+        ydotool_socket_ready: false
+        autostart_enabled: false
+        daemon_service_installed: false
+        daemon_service_active: false
+        pkexec_available: false
+    }
+}
+
+pub fn SystemHealth.input_summary(h: SystemHealth) -> str {
+    if std.os.windows() {
+        if h.uinput_accessible {
+            "Built-in Win32 SendInput (ready)"
+        } else {
+            "Win32 SendInput unavailable"
+        }
+    } else if h.uinput_accessible {
+        "Built-in /dev/uinput (ready)"
+    } else if h.ydotool_socket_ready {
+        "ydotoold fallback (ready)"
+    } else {
+        "Needs one-click hardware permission"
+    }
+}
+
+pub fn probe_system_health(
+    config: AppConfig,
+) -> SystemHealth needs { std.sys.Env, std.sys.Fs, std.sys.Process, PlatformNative } {
+    let uinput_ok = is_uinput_accessible()
+    let autostart_ok = is_autostart_enabled()
+    if std.os.windows() {
+        let running = PlatformNative.daemon_is_running() == 1
+        return SystemHealth {
+            uinput_accessible: uinput_ok
+            ydotool_socket_ready: false
+            autostart_enabled: autostart_ok
+            daemon_service_installed: autostart_ok
+            daemon_service_active: running
+            pkexec_available: false
+        }
+    }
+    let ydo_ok = match config.ydotool_socket {
+        .Some(sock) => try { std.sys.Fs.exists(sock)? } catch { std.sys.IoError { .. } => false }
+        .None => false
+    }
+    let svc_installed = match config.systemd_unit_path {
+        .Some(p) => try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+        .None => false
+    }
+    let svc_active = if svc_installed {
+        let cmd = std.sys.Command {
+            program: "systemctl"
+            args: ["--user", "is-active", "--quiet", "thocky-daemon.service"]
+            cwd: ""
+            env: .None
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: 2_000_000_000
+        }
+        let res = try {
+            Option<std.sys.Output>.Some(std.sys.Process.run_status(cmd)?)
+        } catch {
+            std.sys.IoError { .. } => Option<std.sys.Output>.None
+        }
+        match res {
+            .Some(o) => o.status is .Code { code: 0u8 }
+            .None => false
+        }
+    } else {
+        false
+    }
+    let pkexec_ok = check_access("/usr/bin/pkexec", false) || check_access("/bin/pkexec", false)
+    SystemHealth {
+        uinput_accessible: uinput_ok
+        ydotool_socket_ready: ydo_ok
+        autostart_enabled: autostart_ok
+        daemon_service_installed: svc_installed
+        daemon_service_active: svc_active
+        pkexec_available: pkexec_ok
+    }
+}
+
+/// Generate and enable a background daemon service:
+/// - Linux: `systemd --user` unit + `systemctl --user enable --now`
+/// - Windows: `HKCU\...\Run` login autostart + immediate windowless detached background daemon launch
+pub fn install_systemd_daemon_service(
+    config: AppConfig,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, PlatformNative } fails { WorkspaceError } {
+    if std.os.windows() {
+        let exe_path = try {
+            std.sys.Process.self_path()?
+        } catch {
+            std.sys.IoError { kind, .. } => fail WorkspaceError.Io {
+                operation: "WindowsDaemon.self_path"
+                path: ""
+                message: kind.message()
+            }
+        }
+        if !set_autostart_enabled(true) {
+            fail WorkspaceError.Io {
+                operation: "WindowsDaemon.autostart"
+                path: "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+                message: "Could not register Windows login autostart"
+            }
+        }
+        if PlatformNative.daemon_start(std.bytes.of_str(exe_path)) == 0 {
+            fail WorkspaceError.Io {
+                operation: "WindowsDaemon.start"
+                path: exe_path
+                message: "Registered login autostart, but failed to launch background daemon"
+            }
+        }
+        return "Windows login autostart + background daemon"
+    }
+    let .Some(unit_path_ref) = config.systemd_unit_path else {
+        fail WorkspaceError.MissingField {
+            operation: "Systemd.install"
+            field: "HOME / XDG_CONFIG_HOME"
+        }
+    }
+    let unit_path = unit_path_ref.clone()
+    let exe_path = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { kind, .. } => fail WorkspaceError.Io {
+            operation: "Systemd.self_path"
+            path: ""
+            message: kind.message()
+        }
+    }
+    if native_path_parent(unit_path) is .Some(dir) {
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail WorkspaceError.Io {
+                operation: "Systemd.mkdir"
+                path: dir
+                message: kind.message()
+            }
+        }
+    }
+    let unit = "[Unit]\nDescription=Thocky RP2040 Background Gesture Daemon\nAfter=graphical-session.target\n\n[Service]\nType=simple\nExecStart=$exe_path --daemon\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=default.target\n"
+    try {
+        std.sys.Fs.write(unit_path, std.bytes.of_str(unit))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail WorkspaceError.Io {
+            operation: "Systemd.write_unit"
+            path: unit_path.clone()
+            message: kind.message()
+        }
+    }
+    let reload = std.sys.Command {
+        program: "systemctl"
+        args: ["--user", "daemon-reload"]
+        cwd: ""
+        env: .None
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 5_000_000_000
+    }
+    let _ = try { std.sys.Process.run_status(reload)? } catch { std.sys.IoError { .. } => return unit_path }
+    let enable = std.sys.Command {
+        program: "systemctl"
+        args: ["--user", "enable", "--now", "thocky-daemon.service"]
+        cwd: ""
+        env: .None
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 5_000_000_000
+    }
+    let out = try {
+        std.sys.Process.run_status(enable)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail WorkspaceError.Io {
+            operation: "Systemd.enable"
+            path: unit_path
+            message: kind.message()
+        }
+    }
+    if !(out.status is .Code { code: 0u8 }) {
+        fail WorkspaceError.Io {
+            operation: "Systemd.enable"
+            path: unit_path
+            message: out.stderr.trim()
+        }
+    }
+    unit_path
+}
+
+/// Run the embedded udev unlock graphically via `pkexec <self_path> --install-udev` (zero terminal, zero external script).
+pub fn run_pkexec_udev_unlock(
+    _script_path: str,
+) -> Result<str, str> needs { std.sys.Process } {
+    trigger_graphical_udev_unlock()
+}
+
+/// Commands dispatched from the UI to `HardwareController`.
+pub enum HwCommand {
+    ScanAndAutoConnect { pub notify_if_locked: bool }
+    ScanOnly
+    ConnectVia { pub path: str, pub name: str, pub vid: u16, pub pid: u16, pub layout_id: str }
+    Disconnect
+    ReadViaAll { pub layout_id: str }
+    WriteKeycode {
+        pub layer_idx: u64
+        pub target: SelectedTarget
+        pub keycode: u16
+        pub layout_id: str
+        pub summary: str
+    }
+    WriteVialTapDanceAndKey {
+        pub layer_idx: u64
+        pub target: SelectedTarget
+        pub td_slot: u8
+        pub entry: VialTapDanceEntry
+        pub layout_id: str
+        pub summary: str
+    }
+    WriteViaMacros { pub bytes: Vec<u8> }
+    SetMatrixPollLayout { pub layout_id: str }
+    SyncHostGestures { pub bindings: Vec<HostGestureBinding>, pub macros: Vec<ViaMacroSlot> }
+    TestAction { pub action: GestureAction, pub macros: Vec<ViaMacroSlot> }
+    ProbeSystemHealth
+}
+
+/// Full VIA/Vial keymap, encoder, tap-dance, and macro dump.
+pub struct ViaStateDump {
+    pub layers: Vec<Vec<u16>>
+    pub encoders: Vec<(u16, u16)>
+    pub tap_dances: Vec<VialTapDanceEntry>
+    pub macro_buf: Option<Vec<u8>>
+    pub macro_count: u64
+}
+
+@derive(Copy, Eq)
+pub enum NoticeLevel {
+    Info
+    Success
+    Warning
+    Error
+}
+
+/// Domain events emitted by `HardwareController` back to the UI or test harness.
+pub enum HardwareEvent {
+    ScanUpdated { pub scan: HardwareScan }
+    HealthUpdated { pub health: SystemHealth }
+    ViaConnected { pub info: ViaProbeInfo, pub dump: ViaStateDump, pub notice: str }
+    ViaStateReloaded { pub dump: ViaStateDump, pub notice: str }
+    Disconnected { pub reconnecting: bool, pub notice: Option<(str, NoticeLevel)> }
+    MatrixChanged { pub layout_id: str, pub pressed: Vec<(u64, u64)> }
+    EvdevKey { pub event: EvdevKeyEvent }
+    RxFlash { pub label: str }
+    WriteSucceeded { pub layer_idx: u64, pub target: SelectedTarget, pub summary: str }
+    WriteFailed { pub layer_idx: u64, pub target: SelectedTarget, pub message: str }
+    Notice { pub message: str, pub level: NoticeLevel, pub suppress_if_reconnecting: bool }
+}
+
+/// Configured diagnostic file logger.
+pub struct DiagnosticLogger {
+    pub path: Option<str>
+    pub max_bytes: u64
+}
+
+pub fn DiagnosticLogger.from_config(cfg: AppConfig) -> DiagnosticLogger {
+    DiagnosticLogger {
+        path: match cfg.log_path {
+            .Some(p) => .Some(p.clone())
+            .None => .None
+        }
+        max_bytes: cfg.max_log_bytes
+    }
+}
+
+pub fn DiagnosticLogger.noop() -> DiagnosticLogger {
+    DiagnosticLogger { path: .None, max_bytes: 0 }
+}
+
+pub fn DiagnosticLogger.init(l: DiagnosticLogger) needs { std.sys.Fs, std.sys.Clock } {
+    if l.path is .Some(p) {
+        if native_path_parent(p) is .Some(dir) {
+            let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => {} }
+        }
+        let len = try { std.sys.Fs.stat(p)?.len } catch { std.sys.IoError { .. } => 0 }
+        if len > l.max_bytes {
+            let _ = try { std.sys.Fs.write(p, [])? } catch { std.sys.IoError { .. } => {} }
+        }
+        l.log("=== Thocky started ===")
+    }
+}
+
+pub fn DiagnosticLogger.log(l: DiagnosticLogger, msg: str) needs { std.sys.Fs, std.sys.Clock } {
+    if l.path is .Some(p) {
+        let ts = std.sys.Clock.wall().ns / 1_000_000_000
+        if native_path_parent(p) is .Some(dir) {
+            let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => {} }
+        }
+        let prev = try {
+            std.sys.Fs.read_text(p)?
+        } catch {
+            std.sys.IoError { .. } => ""
+            std.Malformed { .. } => ""
+        }
+        let next = "$prev[$ts] $msg\n"
+        let _ = try { std.sys.Fs.write(p, std.bytes.of_str(next))? } catch { std.sys.IoError { .. } => {} }
+    }
+}
+
+/// Read the last `max_lines` lines from the diagnostic log file for debug reports.
+pub fn DiagnosticLogger.read_tail(l: DiagnosticLogger, max_lines: u64) -> str needs { std.sys.Fs } {
+    let .Some(p) = l.path else { return "(no log path configured)" }
+    let text = try {
+        std.sys.Fs.read_text(p)?
+    } catch {
+        std.sys.IoError { .. } => return "(log file empty)"
+        std.Malformed { .. } => return "(log unreadable)"
+    }
+    let lines = std.text.split(text, "\n")
+    if lines.len() <= max_lines {
+        return text
+    }
+    let start = lines.len() - max_lines
+    let tail: Vec<str> = []
+    let i = start
+    while i < lines.len() {
+        tail.push(lines[i].clone())
+        i += 1
+    }
+    std.text.join(tail, "\n")
+}
+
+/// Collect host-side multi-gesture bindings for a workspace's active layer (shared by GUI & daemon).
+pub fn build_host_bindings_from_workspace(ws: WorkspaceState) -> (str, Vec<HostGestureBinding>, Vec<ViaMacroSlot>) {
+    let layout = ws.layout()
+    let bindings: Vec<HostGestureBinding> = []
+    if !ws.layers.is_empty() {
+        let idx = ws.clamped_layer_idx()
+        let layer = ws.layers[idx]
+        let ki: u64 = 0
+        while ki < layer.keys.len() {
+            let entry = layer.keys[ki]
+            if entry.app_mode.is_some()
+                && (needs_host_gestures_on_plain_via(entry)
+                    || entry.app_mode == Option<AppGestureMode>.Some(.AppOnly))
+            {
+                let r = ki / layout.cols + layout.key_row_offset
+                let c = ki % layout.cols
+                bindings.push(HostGestureBinding.for_workspace(r, c, entry))
+            }
+            ki += 1
+        }
+        if layout.encoder_press_matrix is .Some((er, ec)) {
+            let ep = layer.encoder.press
+            if ep.app_mode.is_some()
+                && (needs_host_gestures_on_plain_via(ep)
+                    || ep.app_mode == Option<AppGestureMode>.Some(.AppOnly))
+            {
+                bindings.push(HostGestureBinding.for_workspace(er, ec, ep))
+            }
+        }
+    }
+    (ws.layout_id.clone(), move bindings, ws.via_macros.clone())
+}
+
+/// Read the complete VIA/Vial state (keymap, encoders, tap dances, macros) from a connected client.
+pub fn read_all_via(
+    mut client: ViaClient,
+    layout_id: str,
+) -> ViaStateDump needs { PlatformNative, std.sys.Clock } fails { ViaError } {
+    let layout = layout_by_id(layout_id)
+    let layers = client.read_full_keymap(layout.matrix_rows, layout.matrix_cols)?
+    let encoders: Vec<(u16, u16)> = []
+    let l: u64 = 0
+    while l < layers.len() {
+        let cw = try { client.get_encoder(l.to_u8(), 0u8, true)? } catch { _ => 0x00A9u16 }
+        let ccw = try { client.get_encoder(l.to_u8(), 0u8, false)? } catch { _ => 0x00AAu16 }
+        encoders.push((cw, ccw))
+        l += 1
+    }
+    let tap_dances = client.read_all_tap_dances()
+    let macro_buf = try {
+        Option<Vec<u8>>.Some(client.read_macros_buffer()?)
+    } catch {
+        _ => Option<Vec<u8>>.None
+    }
+    ViaStateDump {
+        layers: move layers
+        encoders: move encoders
+        tap_dances: move tap_dances
+        macro_buf: move macro_buf
+        macro_count: client.macro_count
+    }
+}
+
+/// Write a keycode to a `SelectedTarget` and verify by reading it back.
+pub fn write_target_keycode(
+    mut client: ViaClient,
+    layer_idx: u64,
+    target: SelectedTarget,
+    keycode: u16,
+    layout_id: str,
+) -> u16 needs { PlatformNative, std.sys.Clock } fails { ViaError } {
+    let layout = layout_by_id(layout_id)
+    let l = layer_idx.to_u8()
+    match target {
+        .Key { index } => {
+            let r = (index / layout.cols + layout.key_row_offset).to_u8()
+            let c = (index % layout.cols).to_u8()
+            client.set_keycode_verified(l, r, c, keycode)?
+        }
+        .EncoderPress => {
+            match layout.encoder_press_matrix {
+                .Some((er, ec)) => client.set_keycode_verified(l, er.to_u8(), ec.to_u8(), keycode)?
+                .None => fail ViaError.Verification { reason: "No encoder switch on this layout" }
+            }
+        }
+        .EncoderCw => client.set_encoder_verified(l, 0u8, true, keycode)?
+        .EncoderCcw => client.set_encoder_verified(l, 0u8, false, keycode)?
+    }
+}
+
+/// Discovery provider (live OS or fake for tests).
+pub enum DeviceDiscovery {
+    Live
+    Fake { pub scan: HardwareScan }
+}
+
+pub fn DeviceDiscovery.scan(d: DeviceDiscovery) -> HardwareScan needs { std.sys.Fs, PlatformNative } {
+    match d {
+        .Live => HardwareScan {
+            via_hid_devices: list_via_hidraw_devices()
+            evdev_devices: discover_macropad_evdev_paths()
+        }
+        .Fake { scan } => scan.clone()
+    }
+}
+
+/// Transport factory (live persistent hidraw or mock Vial for tests).
+pub enum ViaTransportFactory {
+    LiveHidraw { pub timeout_ms: u64 }
+    FakeMock { pub template: MockVial }
+}
+
+pub fn ViaTransportFactory.open(f: ViaTransportFactory, move path: HidrawPath) -> ViaTransport {
+    match f {
+        .LiveHidraw { timeout_ms } => ViaTransport.Hidraw {
+            inner: HidrawTransport.with_timeout(move path, timeout_ms)
+        }
+        .FakeMock { template } => ViaTransport.Mock {
+            inner: template.clone()
+        }
+    }
+}
+
+/// Core hardware controller coordinating VIA/Vial, persistent hidraw, matrix polling,
+/// evdev fallback monitoring, built-in `/dev/uinput` host gestures, connection health,
+/// and exponential hotplug backoff.
+pub struct HardwareController {
+    pub active_via: Option<ViaClient>
+    pub poll_layout_id: str
+    pub last_matrix_sig: str
+    pub manual_disconnect: bool
+    pub health: ConnectionHealth
+    pub hotplug_gate: PollGate
+    pub gestures: HostGestureEngine
+    pub evdev: EvdevPoller
+    pub discovery: DeviceDiscovery
+    pub transport_factory: ViaTransportFactory
+    pub executor: ActionExecutor
+    pub config: AppConfig
+    pub logger: DiagnosticLogger
+}
+
+pub fn HardwareController.new(
+    move config: AppConfig,
+    move discovery: DeviceDiscovery,
+    move transport_factory: ViaTransportFactory,
+    move executor: ActionExecutor,
+    move logger: DiagnosticLogger,
+) -> HardwareController {
+    let hotplug_sched = BackoffSchedule.exponential(config.hotplug_base_interval_ms)
+        .max_delay(config.hotplug_max_interval_ms)
+    let threshold = config.disconnect_error_threshold
+    HardwareController {
+        active_via: .None
+        poll_layout_id: "adafruit-macropad-3x4"
+        last_matrix_sig: ""
+        manual_disconnect: false
+        health: ConnectionHealth.new(threshold)
+        hotplug_gate: PollGate.new(hotplug_sched)
+        gestures: HostGestureEngine.new()
+        evdev: EvdevPoller.disabled()
+        discovery: move discovery
+        transport_factory: move transport_factory
+        executor: move executor
+        config: move config
+        logger: move logger
+    }
+}
+
+pub fn HardwareController.live(move config: AppConfig, move logger: DiagnosticLogger) -> HardwareController {
+    let timeout = config.hid_timeout_ms
+    let sock = match config.ydotool_socket {
+        .Some(s) => Option<str>.Some(s.clone())
+        .None => Option<str>.None
+    }
+    let ctrl = HardwareController.new(
+        move config,
+        DeviceDiscovery.Live,
+        ViaTransportFactory.LiveHidraw { timeout_ms: timeout },
+        ActionExecutor.auto(move sock),
+        move logger,
+    )
+    ctrl.evdev = EvdevPoller.live()
+    ctrl
+}
+
+pub fn HardwareController.shutdown(mut ctrl: HardwareController) needs { PlatformNative } {
+    if std.mem.take(mut ctrl.active_via) is .Some(client) {
+        client.close()
+    }
+    ctrl.evdev.close_all()
+    ctrl.executor.close()
+}
+
+pub fn HardwareController.is_via_connected(ctrl: HardwareController) -> bool {
+    ctrl.active_via.is_some()
+}
+
+pub fn HardwareController.poll_wait_ms(ctrl: HardwareController) -> u64 {
+    if ctrl.active_via.is_some() {
+        if ctrl.gestures.is_active() {
+            ctrl.config.matrix_poll_gesture_ms
+        } else {
+            ctrl.config.matrix_poll_idle_ms
+        }
+    } else {
+        ctrl.config.worker_idle_wait_ms
+    }
+}
+
+priv fn HardwareController.release_mods(
+    mut ctrl: HardwareController,
+    mods: Vec<u16>,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, PlatformNative } {
+    for ev_mod in mods {
+        let _ = try {
+            release_evdev_key(mut ctrl.executor, ev_mod)?
+        } catch {
+            err => ctrl.logger.log("mod release err: ${err.describe()}")
+        }
+    }
+}
+
+priv fn HardwareController.dispatch_gestures(
+    mut ctrl: HardwareController,
+    move triggered: Vec<TriggeredGesture>,
+    move rel_mods: Vec<u16>,
+    macros: Vec<ViaMacroSlot>,
+    mut events: Vec<HardwareEvent>,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, PlatformNative } {
+    ctrl.release_mods(rel_mods)
+    for trig in move triggered {
+        let is_hold_first = (trig.kind == GestureKind.Hold || trig.kind == GestureKind.TapHold) && !trig.is_repeat
+        let lbl = trig.action.label.clone()
+        if !trig.is_repeat {
+            ctrl.logger.log(
+                "gesture (${trig.row},${trig.col}) ${trig.kind.label()} -> $lbl (0x${hex_u16(trig.action.qmk_code)})"
+            )
+            events.push(HardwareEvent.RxFlash { label: "${trig.kind.label()}: $lbl" })
+        }
+        let _ = try {
+            execute_gesture_action(mut ctrl.executor, trig.action, is_hold_first, macros)?
+        } catch {
+            err => ctrl.logger.log("gesture exec failed ($lbl): ${err.describe()}")
+        }
+    }
+}
+
+/// Execute one periodic tick (matrix poll + gesture advance when connected, or evdev + hotplug scan when offline).
+pub fn HardwareController.tick(
+    mut ctrl: HardwareController,
+    now_ms_val: u64,
+    mut events: Vec<HardwareEvent>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, PlatformNative } {
+    if ctrl.active_via.is_some() {
+        if ctrl.evdev.has_open_fds() {
+            ctrl.evdev.close_all()
+        }
+        let client_opt = std.mem.take(mut ctrl.active_via)
+        if client_opt is .Some(client) {
+            let layout = layout_by_id(ctrl.poll_layout_id)
+            let res = try {
+                Result<Vec<(u64, u64)>, ViaError>.Ok(
+                    client.get_switch_matrix_state(layout.matrix_rows, layout.matrix_cols)?
+                )
+            } catch {
+                err => Result<Vec<(u64, u64)>, ViaError>.Err(move err)
+            }
+            match move res {
+                .Ok(active) => {
+                    ctrl.active_via = .Some(move client)
+                    ctrl.health.record_success()
+
+                    if ctrl.gestures.is_active() {
+                        let (triggered, rel_mods) = ctrl.gestures.tick(active, now_ms_val)
+                        let macros = ctrl.gestures.macros.clone()
+                        ctrl.dispatch_gestures(move triggered, move rel_mods, macros, mut events)
+                    }
+
+                    let sig_parts: Vec<str> = []
+                    for coord in active {
+                        sig_parts.push("${coord.0},${coord.1}")
+                    }
+                    let sig = std.text.join(sig_parts, "|")
+                    if sig != ctrl.last_matrix_sig {
+                        ctrl.last_matrix_sig = sig.clone()
+                        if !active.is_empty() {
+                            ctrl.logger.log("matrix pressed: [$sig]")
+                        }
+                        events.push(HardwareEvent.MatrixChanged {
+                            layout_id: ctrl.poll_layout_id.clone()
+                            pressed: move active
+                        })
+                    }
+                }
+                .Err(err) => {
+                    let dropped = ctrl.health.record_error(err.is_disconnect())
+                    if dropped {
+                        ctrl.logger.log("VIA device lost (${err.describe()}) — switching to auto-reconnect")
+                        client.close()
+                        ctrl.active_via = .None
+                        ctrl.last_matrix_sig = ""
+                        ctrl.health.reset()
+                        let released = ctrl.gestures.set_bindings([], [])
+                        ctrl.release_mods(released)
+                        ctrl.hotplug_gate.reset_after(now_ms_val)
+                        events.push(HardwareEvent.Disconnected {
+                            reconnecting: true
+                            notice: .None
+                        })
+                    } else {
+                        ctrl.active_via = .Some(move client)
+                    }
+                }
+            }
+        }
+    } else {
+        let ev_keys = ctrl.evdev.poll_events(now_ms_val)
+        for ev in move ev_keys {
+            events.push(HardwareEvent.EvdevKey { event: move ev })
+        }
+        if !ctrl.manual_disconnect && ctrl.hotplug_gate.is_due(now_ms_val) {
+            ctrl.hotplug_gate.mark_attempt(now_ms_val)
+            ctrl.handle_command(HwCommand.ScanAndAutoConnect { notify_if_locked: false }, mut events)
+        }
+    }
+}
+
+/// Process a single `HwCommand` deterministically and append resulting events.
+pub fn HardwareController.handle_command(
+    mut ctrl: HardwareController,
+    move cmd: HwCommand,
+    mut events: Vec<HardwareEvent>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, PlatformNative } {
+    if ctrl.active_via.is_none() {
+        match cmd {
+            .WriteKeycode { layer_idx, target, .. } => {
+                events.push(HardwareEvent.WriteFailed {
+                    layer_idx
+                    target
+                    message: "Board disconnected — not saved."
+                })
+                return
+            }
+            .WriteVialTapDanceAndKey { layer_idx, target, .. } => {
+                events.push(HardwareEvent.WriteFailed {
+                    layer_idx
+                    target
+                    message: "Board disconnected — not saved."
+                })
+                return
+            }
+            .WriteViaMacros { .. } => {
+                events.push(HardwareEvent.Notice {
+                    message: "Board disconnected. Nothing saved to hardware."
+                    level: .Error
+                    suppress_if_reconnecting: false
+                })
+                return
+            }
+            _ => {}
+        }
+    }
+
+    match move cmd {
+        .ProbeSystemHealth => {
+            let h = probe_system_health(ctrl.config)
+            events.push(HardwareEvent.HealthUpdated { health: move h })
+        }
+        .TestAction { action, macros } => {
+            let lbl = action.label.clone()
+            let res = try {
+                execute_gesture_action(mut ctrl.executor, action, false, macros)?
+                Option<str>.None
+            } catch {
+                err => Option<str>.Some(err.describe())
+            }
+            match move res {
+                .None => {
+                    events.push(HardwareEvent.RxFlash { label: "Tested: $lbl" })
+                    events.push(HardwareEvent.Notice {
+                        message: "✓ Fired test action: $lbl"
+                        level: .Success
+                        suppress_if_reconnecting: false
+                    })
+                }
+                .Some(msg) => {
+                    events.push(HardwareEvent.Notice {
+                        message: "Test action failed: $msg"
+                        level: .Error
+                        suppress_if_reconnecting: false
+                    })
+                }
+            }
+        }
+        .ScanOnly => {
+            let scan = ctrl.discovery.scan()
+            events.push(HardwareEvent.ScanUpdated { scan: move scan })
+            let h = probe_system_health(ctrl.config)
+            events.push(HardwareEvent.HealthUpdated { health: move h })
+        }
+        .ScanAndAutoConnect { notify_if_locked } => {
+            ctrl.manual_disconnect = false
+            let scan = ctrl.discovery.scan()
+            let ready_via: Option<(str, str, u16, u16)> = .None
+            let locked_via = false
+            for d in scan.via_hid_devices {
+                if d.is_via_raw_hid && d.accessible && ready_via.is_none() {
+                    ready_via = .Some((d.path.clone(), d.name.clone(), d.vid, d.pid))
+                }
+                if d.is_via_raw_hid && !d.accessible {
+                    locked_via = true
+                }
+            }
+
+            events.push(HardwareEvent.ScanUpdated { scan: move scan })
+
+            if ready_via is .Some((path, name, vid, pid)) {
+                if ctrl.active_via.is_none() {
+                    let lid = suggest_layout_for_device(vid, pid, name) ?? ctrl.poll_layout_id.clone()
+                    ctrl.handle_command(HwCommand.ConnectVia { path, name, vid, pid, layout_id: move lid }, mut events)
+                    return
+                }
+            }
+
+            if locked_via && ctrl.active_via.is_none() && notify_if_locked {
+                events.push(HardwareEvent.Notice {
+                    message: "Still waiting for /dev/hidraw permissions — unlock udev rules first."
+                    level: .Warning
+                    suppress_if_reconnecting: false
+                })
+            }
+        }
+        .ConnectVia { path, name, vid, pid, layout_id } => {
+            ctrl.manual_disconnect = false
+            if std.mem.take(mut ctrl.active_via) is .Some(old) {
+                old.close()
+            }
+            ctrl.logger.log("probing VIA device $path ($name)...")
+            let res = try {
+                let valid_path = HidrawPath.try_new(path)?
+                let transport = ctrl.transport_factory.open(move valid_path)
+                let client = ViaClient.new(move transport)
+                let info = client.probe(path, name)?
+                info.vid = vid
+                info.pid = pid
+                let dump = read_all_via(mut client, layout_id)?
+                Result<(ViaClient, ViaProbeInfo, ViaStateDump), ViaError>.Ok((move client, move info, move dump))
+            } catch {
+                err => Result<(ViaClient, ViaProbeInfo, ViaStateDump), ViaError>.Err(move err)
+            }
+            match move res {
+                .Ok((client, info, dump)) => {
+                    ctrl.logger.log(
+                        "connected ${info.product_name} on $path — VIA v${info.protocol_version}, layers=${info.layer_count}, macros=${info.macro_count}"
+                    )
+                    let released = ctrl.gestures.set_bindings([], [])
+                    ctrl.release_mods(released)
+                    ctrl.active_via = .Some(move client)
+                    ctrl.poll_layout_id = move layout_id
+                    ctrl.last_matrix_sig = ""
+                    ctrl.health.reset()
+                    ctrl.hotplug_gate.reset_immediate()
+                    let fw = match info.vial_protocol {
+                        .Some(vp) => "Vial v$vp · ${info.tap_dance_count} TD slots"
+                        .None => "VIA v${info.protocol_version}"
+                    }
+                    let notice = "Connected ${info.product_name} ($fw)"
+                    events.push(HardwareEvent.ViaConnected { info: move info, dump: move dump, notice: move notice })
+                }
+                .Err(err) => {
+                    ctrl.logger.log("connect VIA failed on $path: ${err.describe()}")
+                    events.push(HardwareEvent.Notice {
+                        message: "Connect failed: ${err.describe()}"
+                        level: .Error
+                        suppress_if_reconnecting: true
+                    })
+                }
+            }
+        }
+        .Disconnect => {
+            if std.mem.take(mut ctrl.active_via) is .Some(client) {
+                client.close()
+            }
+            ctrl.last_matrix_sig = ""
+            ctrl.manual_disconnect = true
+            ctrl.health.reset()
+            let released = ctrl.gestures.set_bindings([], [])
+            ctrl.release_mods(released)
+            ctrl.logger.log("user disconnected manually")
+            events.push(HardwareEvent.Disconnected {
+                reconnecting: false
+                notice: .Some(("Disconnected — Offline mode.", NoticeLevel.Info))
+            })
+        }
+        .ReadViaAll { layout_id } => {
+            let client_opt = std.mem.take(mut ctrl.active_via)
+            if client_opt is .Some(client) {
+                let res = try {
+                    Result<ViaStateDump, ViaError>.Ok(read_all_via(mut client, layout_id)?)
+                } catch {
+                    err => Result<ViaStateDump, ViaError>.Err(move err)
+                }
+                ctrl.active_via = .Some(move client)
+                match move res {
+                    .Ok(dump) => {
+                        ctrl.logger.log("re-read full VIA keymap & macros ok")
+                        events.push(HardwareEvent.ViaStateReloaded {
+                            dump: move dump
+                            notice: "Reloaded live keys, gestures & macros from RP2040."
+                        })
+                    }
+                    .Err(err) => {
+                        ctrl.logger.log("ReadViaAll failed: ${err.describe()}")
+                        events.push(HardwareEvent.Notice {
+                            message: "Read failed: ${err.describe()}"
+                            level: .Error
+                            suppress_if_reconnecting: false
+                        })
+                    }
+                }
+            }
+        }
+        .WriteKeycode { layer_idx, target, keycode, layout_id, summary } => {
+            let client_opt = std.mem.take(mut ctrl.active_via)
+            if client_opt is .Some(client) {
+                let res = try {
+                    Result<u16, ViaError>.Ok(write_target_keycode(mut client, layer_idx, target, keycode, layout_id)?)
+                } catch {
+                    err => Result<u16, ViaError>.Err(move err)
+                }
+                ctrl.active_via = .Some(move client)
+                match move res {
+                    .Ok(v) if v == keycode => {
+                        ctrl.logger.log("write_keycode layer=$layer_idx sent=0x${hex_u16(keycode)} readback=0x${hex_u16(v)} ($summary)")
+                        events.push(HardwareEvent.WriteSucceeded { layer_idx, target, summary: move summary })
+                    }
+                    .Ok(v) => {
+                        ctrl.logger.log("write_keycode MISMATCH layer=$layer_idx sent=0x${hex_u16(keycode)} readback=0x${hex_u16(v)}")
+                        events.push(HardwareEvent.WriteFailed {
+                            layer_idx
+                            target
+                            message: "Sent $summary, board returned 0x${hex_u16(v)}"
+                        })
+                    }
+                    .Err(err) => {
+                        ctrl.logger.log("write_keycode FAILED: ${err.describe()}")
+                        events.push(HardwareEvent.WriteFailed {
+                            layer_idx
+                            target
+                            message: "Write failed: ${err.describe()}"
+                        })
+                    }
+                }
+            }
+        }
+        .WriteVialTapDanceAndKey { layer_idx, target, td_slot, entry, layout_id, summary } => {
+            let client_opt = std.mem.take(mut ctrl.active_via)
+            if client_opt is .Some(client) {
+                let td_kc = tap_dance_keycode(td_slot)
+                let prev_td = try {
+                    Option<VialTapDanceEntry>.Some(client.read_tap_dance(td_slot)?)
+                } catch {
+                    _ => Option<VialTapDanceEntry>.None
+                }
+                let res = try {
+                    client.write_tap_dance(td_slot, entry)?
+                    let v = try {
+                        write_target_keycode(mut client, layer_idx, target, td_kc, layout_id)?
+                    } catch {
+                        err => {
+                            if prev_td is .Some(old) {
+                                let _ = try { client.write_tap_dance(td_slot, old)? } catch { _ => {} }
+                            }
+                            fail err
+                        }
+                    }
+                    if v != td_kc {
+                        if prev_td is .Some(old) {
+                            let _ = try { client.write_tap_dance(td_slot, old)? } catch { _ => {} }
+                        }
+                    }
+                    Result<u16, ViaError>.Ok(v)
+                } catch {
+                    err => Result<u16, ViaError>.Err(move err)
+                }
+                ctrl.active_via = .Some(move client)
+                match move res {
+                    .Ok(v) if v == td_kc => {
+                        events.push(HardwareEvent.WriteSucceeded { layer_idx, target, summary: move summary })
+                    }
+                    .Ok(v) => {
+                        events.push(HardwareEvent.WriteFailed {
+                            layer_idx
+                            target
+                            message: "Board returned 0x${hex_u16(v)} instead of TD($td_slot)"
+                        })
+                    }
+                    .Err(err) => {
+                        events.push(HardwareEvent.WriteFailed {
+                            layer_idx
+                            target
+                            message: "Tap Dance write failed: ${err.describe()}"
+                        })
+                    }
+                }
+            }
+        }
+        .WriteViaMacros { bytes } => {
+            let client_opt = std.mem.take(mut ctrl.active_via)
+            if client_opt is .Some(client) {
+                let res = try {
+                    client.write_macros_buffer(bytes)?
+                    Result<(), ViaError>.Ok(())
+                } catch {
+                    err => Result<(), ViaError>.Err(move err)
+                }
+                ctrl.active_via = .Some(move client)
+                match move res {
+                    .Ok(()) => events.push(HardwareEvent.Notice {
+                        message: "Macros saved and verified on board"
+                        level: .Success
+                        suppress_if_reconnecting: false
+                    })
+                    .Err(err) => events.push(HardwareEvent.Notice {
+                        message: "Macro write failed: ${err.describe()}"
+                        level: .Error
+                        suppress_if_reconnecting: false
+                    })
+                }
+            }
+        }
+        .SetMatrixPollLayout { layout_id } => {
+            ctrl.poll_layout_id = move layout_id
+            ctrl.last_matrix_sig = ""
+        }
+        .SyncHostGestures { bindings, macros } => {
+            let released = ctrl.gestures.set_bindings(move bindings, move macros)
+            ctrl.release_mods(released)
+        }
+    }
+}

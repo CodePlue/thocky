@@ -1,0 +1,1104 @@
+namespace thocky_core
+
+test "via error classifies transient and disconnect accurately" {
+    let timeout = ViaError.Timeout {
+        operation: "Via.transact"
+        path: "/dev/hidraw0"
+        cmd: 0x04u8
+    }
+    assert timeout.is_transient()
+    assert !timeout.is_disconnect()
+
+    let disconnected = ViaError.Io {
+        operation: "Via.read"
+        path: "/dev/hidraw0"
+        errno_code: std.os.ENOENT
+        message: "gone"
+    }
+    assert !disconnected.is_transient()
+    assert disconnected.is_disconnect()
+
+    let bad_path = ViaError.InvalidHidrawPath { path: "/etc/passwd" }
+    assert !bad_path.is_transient()
+    assert !bad_path.is_disconnect()
+}
+
+test "error descriptions include operation context" {
+    let err = WorkspaceError.MissingField {
+        operation: "Workspace.from_json"
+        field: "layers"
+    }
+    let desc = err.describe()
+    assert desc.contains("Workspace.from_json")
+    assert desc.contains("layers")
+}
+
+test "config decodes valid overrides deterministically" {
+    let src = MapConfigSource.new()
+    src.set("HOME", "/tmp/mf-home")
+    src.set("XDG_RUNTIME_DIR", "/tmp/mf-run")
+    src.set("THOCKY_HID_TIMEOUT_MS", "2500")
+    src.set("THOCKY_HOTPLUG_MS", "2000")
+    src.set("THOCKY_HOTPLUG_MAX_MS", "8000")
+    src.set("THOCKY_DISCONNECT_ERRORS", "5")
+
+    let cfg = AppConfig.from_map_for_os(src, false)?
+    assert cfg.hid_timeout_ms == 2500
+    assert cfg.hotplug_base_interval_ms == 2000
+    assert cfg.hotplug_max_interval_ms == 8000
+    assert cfg.disconnect_error_threshold == 5u8
+    assert cfg.gui_pid_path == "/tmp/mf-run/thocky-gui.pid"
+    assert cfg.log_path == .Some("/tmp/mf-home/.local/state/thocky/thocky.log")
+    assert cfg.ydotool_socket == .Some("/tmp/mf-run/.ydotool_socket")
+}
+
+test "config rejects malformed or out of range values" {
+    let bad_int = MapConfigSource.new()
+    bad_int.set("THOCKY_HID_TIMEOUT_MS", "fast")
+    let r1 = try {
+        let _ = AppConfig.from_map(bad_int)?
+        false
+    } catch {
+        ConfigError.InvalidInteger { key, .. } => key == "THOCKY_HID_TIMEOUT_MS"
+        _ => false
+    }
+    assert r1
+
+    let oor = MapConfigSource.new()
+    oor.set("THOCKY_DISCONNECT_ERRORS", "99")
+    let r2 = try {
+        let _ = AppConfig.from_map(oor)?
+        false
+    } catch {
+        ConfigError.OutOfRange { key, value, .. } => key == "THOCKY_DISCONNECT_ERRORS" && value == 99
+        _ => false
+    }
+    assert r2
+
+    let empty_p = MapConfigSource.new()
+    empty_p.set("THOCKY_STATE_PATH", "   ")
+    let r3 = try {
+        let _ = AppConfig.from_map(empty_p)?
+        false
+    } catch {
+        ConfigError.EmptyValue { key } => key == "THOCKY_STATE_PATH"
+        _ => false
+    }
+    assert r3
+}
+
+test "exponential schedule caps and bounds retries" {
+    let sched = BackoffSchedule.exponential(50).max_delay(150).up_to(4u32)
+    assert sched.delay_for_ms(0u32) == .Some(50)
+    assert sched.delay_for_ms(1u32) == .Some(100)
+    assert sched.delay_for_ms(2u32) == .Some(150)
+    assert sched.delay_for_ms(3u32) == .Some(150)
+    assert sched.delay_for_ms(4u32) == .None
+}
+
+test "poll gate backs off and resets cleanly" {
+    let t0: u64 = 10_000
+    let gate = PollGate.new(BackoffSchedule.exponential(1000).max_delay(4000))
+    assert gate.is_due(t0)
+    gate.mark_attempt(t0)
+    assert !gate.is_due(t0 + 999)
+    assert gate.is_due(t0 + 1000)
+
+    gate.mark_attempt(t0 + 1000)
+    assert !gate.is_due(t0 + 2999)
+    assert gate.is_due(t0 + 3000)
+
+    gate.reset_immediate()
+    assert gate.is_due(t0)
+}
+
+test "connection health tracks threshold and immediate disconnect" {
+    let health = ConnectionHealth.new(3u8)
+    assert !health.record_error(false)
+    assert !health.record_error(false)
+    health.record_success()
+    assert !health.record_error(false)
+    assert health.record_error(true)
+}
+
+test "workspace json roundtrip preserves gestures and macros" {
+    let ws = WorkspaceState.default()
+    ws.dock_auto_hide = true
+    let e = ws.layers[0].keys[3].clone()
+    e.term_ms = TappingTermMs.try_new(250u16)?
+    e.td_slot = .Some(2u8)
+    ws.set_entry_at(0, SelectedTarget.Key { index: 3 }, move e)
+
+    let json = ws.to_json_pretty()
+    let parsed = WorkspaceState.from_json_str(json)?
+    assert parsed.dock_auto_hide
+    let pk = parsed.layers[0].keys[3].clone()
+    assert pk.tap.qmk_code == 0x0106u16
+    assert pk.double_tap.is_some()
+    assert pk.term_ms.as_u16() == 250u16
+    assert pk.td_slot == .Some(2u8)
+    assert parsed.via_macros.len() == 16
+    assert parsed.via_macros[0].steps.len() == 1
+}
+
+test "tapping term validates bounds and adjusts safely" {
+    let too_low = try {
+        let _ = TappingTermMs.try_new(49u16)?
+        false
+    } catch {
+        WorkspaceError.InvalidTappingTerm { value, .. } => value == 49u16
+        _ => false
+    }
+    assert too_low
+
+    let too_high = try {
+        let _ = TappingTermMs.try_new(1001u16)?
+        false
+    } catch {
+        WorkspaceError.InvalidTappingTerm { value, .. } => value == 1001u16
+        _ => false
+    }
+    assert too_high
+
+    let term = TappingTermMs.try_new(200u16)?
+    assert term.adjust(-500).as_u16() == TAPPING_TERM_MIN
+    assert term.adjust(2000).as_u16() == TAPPING_TERM_MAX
+    assert TappingTermMs.from_vial_wire(0u16) == TappingTermMs.default()
+}
+
+test "workspace decode reports typed errors" {
+    let bad = try {
+        let _ = WorkspaceState.from_json_str("{not json")?
+        false
+    } catch {
+        WorkspaceError.InvalidJson { .. } => true
+        _ => false
+    }
+    assert bad
+
+    let missing = try {
+        let _ = WorkspaceState.from_json_str("{}")?
+        false
+    } catch {
+        WorkspaceError.MissingField { field, .. } => field == "layers"
+        _ => false
+    }
+    assert missing
+
+    let empty_l = try {
+        let _ = WorkspaceState.from_json_str("{\"layers\":[]}")?
+        false
+    } catch {
+        WorkspaceError.EmptyLayers { .. } => true
+        _ => false
+    }
+    assert empty_l
+}
+
+test "file workspace store persists atomically" {
+    provide { std.sys.MemFs } {
+        let path = "/mem/thocky/state.json"
+        let store = FileWorkspaceStore.new(path)
+        assert store.load()?.is_none()
+
+        let ws = WorkspaceState.default()
+        ws.active_layer_idx = 1
+        store.save(ws)?
+        assert !std.sys.Fs.exists("${path}.tmp")?
+
+        let loaded = store.load()?
+        assert loaded.is_some()
+        match loaded {
+            .Some(w) => assert w.active_layer_idx == 1
+            .None => assert false
+        }
+    }
+}
+
+test "mod tap and layer tap compile and decode" {
+    let lt = try_compile_mod_or_layer_tap(0x0004u16, 0x5221u16)
+    assert lt == .Some(0x4104u16)
+    assert decode_mod_or_layer_tap(0x4104u16) == .Some((0x0004u16, 0x5221u16))
+
+    let mt = try_compile_mod_or_layer_tap(0x0029u16, 0x00E0u16)
+    assert mt == .Some(0x2129u16)
+    assert decode_mod_or_layer_tap(0x2129u16) == .Some((0x0029u16, 0x00E0u16))
+
+    // Non-basic consumer/media, mouse, and modifier codes must NOT compile into MT/LT
+    assert try_compile_mod_or_layer_tap(0x00A8u16, 0x00E0u16).is_none()
+    assert try_compile_mod_or_layer_tap(0x00D1u16, 0x00E0u16).is_none()
+    assert try_compile_mod_or_layer_tap(0x00E1u16, 0x00E0u16).is_none()
+}
+
+test "via v2 macro buffer roundtrips text keys and delays" {
+    let slots: Vec<ViaMacroSlot> = [
+        ViaMacroSlot {
+            id: 0
+            steps: [
+                MacroStep.Text { value: "hello" },
+                MacroStep.Delay { ms: 300u32 },
+                MacroStep.Key { code: "LEFT_CONTROL" },
+                MacroStep.Tap { code: "C" },
+                MacroStep.Release { code: "LEFT_CONTROL" },
+            ]
+        },
+        ViaMacroSlot {
+            id: 1
+            steps: [MacroStep.Text { value: "world" }]
+        },
+    ]
+    let encoded = encode_via_macros(slots, true)
+    let decoded = decode_via_macros(encoded, 2)
+    assert decoded.len() == 2
+    assert decoded[0].steps == slots[0].steps
+    assert decoded[1].steps == slots[1].steps
+}
+
+test "encodes and decodes linux input event frame and maps ascii to evdev" {
+    let frame = encode_input_event(1u16, 30u16, 1)
+    assert decode_input_event(frame) == .Some((1u16, 30u16, 1))
+    let rel_frame = encode_input_event(2u16, 8u16, -3)
+    assert decode_input_event(rel_frame) == .Some((2u16, 8u16, -3))
+
+    assert ascii_to_evdev('a') == .Some((false, 30u16))
+    assert ascii_to_evdev('A') == .Some((true, 30u16))
+    assert ascii_to_evdev('!') == .Some((true, 2u16))
+    assert ascii_to_evdev('\n') == .Some((false, 28u16))
+}
+
+test "vial probe tap dance and macro bank roundtrip" {
+    provide { PlatformNative, std.sys.Clock.Fixed } {
+        let client = ViaClient.new(ViaTransport.Mock { inner: MockVial.new(2, 5, 3, true) })
+        let info = client.probe("/dev/hidraw0", "Adafruit MacroPad")?
+        assert info.is_vial()
+        assert info.vial_protocol == .Some(6u32)
+        assert info.tap_dance_count == 8u8
+
+        let td = VialTapDanceEntry {
+            on_tap: 0x0106u16
+            on_hold: 0x0104u16
+            on_double_tap: 0x011Bu16
+            on_tap_hold: 0x7700u16
+            tapping_term_ms: 220u16
+        }
+        client.write_tap_dance(0u8, td)?
+        assert client.read_tap_dance(0u8)? == td
+
+        let msg = b"git status\n\0"
+        client.write_macros_buffer(msg)?
+        let buf = client.read_macros_buffer()?
+        assert buf.len() == 64
+        assert buf[0] == 'g'
+        assert buf[10] == '\n'
+        assert buf[11] == 0u8
+
+        // Overflow must fail without corrupting existing bank
+        let too_big: Vec<u8> = []
+        let i: u64 = 0
+        while i < 65 {
+            too_big.push(1u8)
+            i += 1
+        }
+        let failed = try {
+            client.write_macros_buffer(too_big)?
+            false
+        } catch {
+            ViaError.Verification { .. } => true
+            _ => false
+        }
+        assert failed
+    }
+}
+
+test "plain via retries transient timeout and decodes v11 and v12 matrix" {
+    provide { PlatformNative, std.sys.Clock.Fixed } {
+        let mock = MockVial.new(2, 5, 3, false)
+        mock.fail_next_transient = 2u8
+        let client = ViaClient.new(ViaTransport.Mock { inner: move mock })
+            .with_read_retry(BackoffSchedule.spaced(0).up_to(2u32))
+        assert client.get_keycode(0u8, 0u8, 0u8)? == 0x0004u16
+        assert client.set_keycode_verified(0u8, 1u8, 0u8, 0x0106u16)? == 0x0106u16
+
+        let m12 = MockVial.new(1, 5, 3, false)
+        m12.matrix_rows[1] = 0b0000_0101u8
+        let c12 = ViaClient.new(ViaTransport.Mock { inner: move m12 })
+        let _ = c12.probe("/dev/hidraw0", "v12")?
+        let p12 = c12.get_switch_matrix_state(5, 3)?
+        assert p12.len() == 2
+        assert p12[0] == (1, 0)
+        assert p12[1] == (1, 2)
+
+        let m11 = MockVial.new(1, 5, 3, false)
+        m11.protocol_version = 0x000Bu16
+        m11.matrix_rows[2] = 0b0000_0010u8
+        let c11 = ViaClient.new(ViaTransport.Mock { inner: move m11 })
+        let _ = c11.probe("/dev/hidraw0", "v11")?
+        let p11 = c11.get_switch_matrix_state(5, 3)?
+        assert p11.len() == 1
+        assert p11[0] == (2, 1)
+
+        let ok_hid = HidrawPath.try_new("/dev/hidraw4")?
+        assert ok_hid.path == "/dev/hidraw4"
+        let bad_hid = try {
+            let _ = HidrawPath.try_new("/tmp/hidraw4")?
+            false
+        } catch {
+            ViaError.InvalidHidrawPath { .. } => true
+            _ => false
+        }
+        assert bad_hid
+    }
+}
+
+test "suggest layout detects macropad and xiao boards from vid pid" {
+    assert suggest_layout_for_device(0x239Au16, 0x0108u16, "Adafruit MacroPad") == .Some("adafruit-macropad-3x4")
+    assert suggest_layout_for_device(0x2886u16, 0x0042u16, "Seeed XIAO RP2040") == .Some("xiao-3x3")
+    assert suggest_layout_for_device(0x2886u16, 0x0042u16, "XIAO 2x2 Pad") == .Some("xiao-2x2")
+    assert suggest_layout_for_device(0x1234u16, 0x5678u16, "Unknown Custom").is_none()
+}
+
+test "gesture engine resolves tap double tap hold and tap hold deterministically" {
+    let entry = KeyEntry.simple("Copy", 0x0106u16, [])
+    entry.double_tap = .Some(GestureAction.new("Cut", 0x011Bu16, []))
+    entry.hold = .Some(GestureAction.new("Vol +", 0x00A9u16, []))
+    entry.tap_hold = .Some(GestureAction.new("LCtrl", 0x00E0u16, []))
+    entry.term_ms = TappingTermMs.try_new(200u16)?
+
+    let engine = HostGestureEngine.new()
+    let _ = engine.set_bindings([HostGestureBinding.from_entry(1, 0, entry)], [])
+
+    let t0: u64 = 1000
+    let pressed: Vec<(u64, u64)> = [(1, 0)]
+    let empty: Vec<(u64, u64)> = []
+
+    // 1. Single Tap
+    assert engine.tick(pressed, t0).0.is_empty()
+    assert engine.tick(empty, t0 + 60).0.is_empty()
+    let (f1, _) = engine.tick(empty, t0 + 260)
+    assert f1.len() == 1
+    assert f1[0].kind == .Tap
+    assert f1[0].action.qmk_code == 0x0106u16
+
+    // 2. Double Tap
+    let t1 = t0 + 500
+    let _ = engine.tick(pressed, t1)
+    let _ = engine.tick(empty, t1 + 40)
+    let _ = engine.tick(pressed, t1 + 90)
+    let (f2, _) = engine.tick(empty, t1 + 130)
+    assert f2.len() == 1
+    assert f2[0].kind == .DoubleTap
+    assert f2[0].action.qmk_code == 0x011Bu16
+
+    // 3. Hold with repeatable media (Vol +)
+    let t2 = t0 + 1000
+    let _ = engine.tick(pressed, t2)
+    let (f3, _) = engine.tick(pressed, t2 + 200)
+    assert f3.len() == 1
+    assert f3[0].kind == .Hold
+    assert !f3[0].is_repeat
+    let (rep, _) = engine.tick(pressed, t2 + 320)
+    assert rep.len() == 1
+    assert rep[0].is_repeat
+    let _ = engine.tick(empty, t2 + 360)
+
+    // 4. Tap + Hold modifier releases modifier on key-up
+    let t3 = t0 + 2000
+    let _ = engine.tick(pressed, t3)
+    let _ = engine.tick(empty, t3 + 40)
+    let _ = engine.tick(pressed, t3 + 80)
+    let (f4, _) = engine.tick(pressed, t3 + 280)
+    assert f4.len() == 1
+    assert f4[0].kind == .TapHold
+    let (_, rel4) = engine.tick(empty, t3 + 400)
+    assert rel4.len() == 1
+    assert rel4[0] == 29u16
+
+    // 5. Dropping a binding while modifier held releases it
+    let t4 = t0 + 3000
+    let _ = engine.tick(pressed, t4)
+    let _ = engine.tick(empty, t4 + 40)
+    let _ = engine.tick(pressed, t4 + 80)
+    let (f5, _) = engine.tick(pressed, t4 + 280)
+    assert f5.len() == 1
+    let rel_clear = engine.set_bindings([], [])
+    assert rel_clear.len() == 1
+    assert rel_clear[0] == 29u16
+}
+
+test "macro executor always releases held keys when a step fails" {
+    provide { std.sys.Host, PlatformNative } {
+        let rec = RecordingExecutor.new()
+        rec.fail_on_call = .Some(2)
+        let exec = ActionExecutor.Recording { rec: move rec }
+
+        let macros: Vec<ViaMacroSlot> = [
+            ViaMacroSlot {
+                id: 0
+                steps: [
+                    MacroStep.Key { code: "LEFT_CONTROL" },
+                    MacroStep.Delay { ms: 250u32 },
+                    MacroStep.Tap { code: "C" },
+                    MacroStep.Release { code: "LEFT_CONTROL" },
+                ]
+            }
+        ]
+        let action = GestureAction.new("M0", 0x7700u16, [])
+        let got_err = try {
+            execute_gesture_action(mut exec, action, false, macros)?
+            false
+        } catch {
+            err => err.describe().contains("injected failure")
+        }
+        assert got_err
+
+        match exec {
+            .Recording { rec: r } => {
+                assert r.sleeps_ms.len() == 1
+                assert r.sleeps_ms[0] == 250
+                assert r.commands.len() == 3
+                assert r.commands[0] == ["key", "29:1"]
+                assert r.commands[1] == ["key", "46:1", "46:0"]
+                assert r.commands[2] == ["key", "29:0"]
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "hardware controller auto connects writes verified keycode and executes host gesture" {
+    provide { std.sys.Host, PlatformNative } {
+        let scan = HardwareScan.empty()
+        scan.via_hid_devices.push(ViaHidDevice {
+            path: "/dev/hidraw4"
+            name: "Adafruit MacroPad RP2040"
+            vid: 0x239Au16
+            pid: 0x0108u16
+            vendor: "Adafruit"
+            is_via_raw_hid: true
+            accessible: true
+        })
+
+        let ctrl = HardwareController.new(
+            AppConfig.default(),
+            DeviceDiscovery.Fake { scan: move scan },
+            ViaTransportFactory.FakeMock { template: MockVial.new(2, 5, 3, false) },
+            ActionExecutor.Recording { rec: RecordingExecutor.new() },
+            DiagnosticLogger.noop(),
+        )
+
+        let events: Vec<HardwareEvent> = []
+        ctrl.handle_command(HwCommand.ScanAndAutoConnect { notify_if_locked: false }, mut events)
+        assert ctrl.is_via_connected()
+
+        // Write verified keycode to key 0 (row 1, col 0 on MacroPad 3x4)
+        events.clear()
+        ctrl.handle_command(
+            HwCommand.WriteKeycode {
+                layer_idx: 0
+                target: SelectedTarget.Key { index: 0 }
+                keycode: 0x0106u16
+                layout_id: "adafruit-macropad-3x4"
+                summary: "Copy"
+            },
+            mut events,
+        )
+        let saw_ok = false
+        for ev in events {
+            if ev is .WriteSucceeded { layer_idx: 0, target: .Key { index: 0 }, .. } {
+                saw_ok = true
+            }
+        }
+        assert saw_ok
+
+        // Bind a double-tap gesture and simulate physical double-tap
+        let entry = KeyEntry.simple("Copy", 0x0106u16, [])
+        entry.double_tap = .Some(GestureAction.new("Cut", 0x011Bu16, []))
+        entry.term_ms = TappingTermMs.try_new(200u16)?
+        ctrl.handle_command(
+            HwCommand.SyncHostGestures {
+                bindings: [HostGestureBinding.from_entry(1, 0, entry)]
+                macros: []
+            },
+            mut events,
+        )
+
+        // Drive mock matrix rows for physical double-tap at (1, 0)
+        let t0: u64 = 5000
+        set_mock_matrix_row(mut ctrl, 1, 0b0001u8)
+        ctrl.tick(t0, mut events)
+        set_mock_matrix_row(mut ctrl, 1, 0b0000u8)
+        ctrl.tick(t0 + 40, mut events)
+        set_mock_matrix_row(mut ctrl, 1, 0b0001u8)
+        ctrl.tick(t0 + 90, mut events)
+        set_mock_matrix_row(mut ctrl, 1, 0b0000u8)
+        ctrl.tick(t0 + 130, mut events)
+
+        match ctrl.executor {
+            .Recording { rec } => {
+                assert rec.commands.len() == 1
+                assert rec.commands[0] == ["key", "29:1", "45:1", "45:0", "29:0"]
+            }
+            _ => assert false
+        }
+    }
+}
+
+priv fn set_mock_matrix_row(mut ctrl: HardwareController, row: u64, bits: u8) {
+    let client_opt = std.mem.take(mut ctrl.active_via)
+    if client_opt is .Some(client) {
+        let cur = std.mem.replace(mut client.transport, ViaTransport.Hidraw {
+            inner: HidrawTransport { path: HidrawPath { path: "" }, timeout_ms: 0, handle: .None }
+        })
+        match move cur {
+            .Mock { inner } => {
+                let m = inner
+                m.matrix_rows[row] = bits
+                client.transport = .Mock { inner: move m }
+            }
+            other => {
+                client.transport = move other
+            }
+        }
+        ctrl.active_via = .Some(move client)
+    }
+}
+
+priv fn set_mock_disconnect(mut ctrl: HardwareController) {
+    let client_opt = std.mem.take(mut ctrl.active_via)
+    if client_opt is .Some(client) {
+        let cur = std.mem.replace(mut client.transport, ViaTransport.Hidraw {
+            inner: HidrawTransport { path: HidrawPath { path: "" }, timeout_ms: 0, handle: .None }
+        })
+        match move cur {
+            .Mock { inner } => {
+                let m = inner
+                m.fail_all_with_disconnect = true
+                client.transport = .Mock { inner: move m }
+            }
+            other => {
+                client.transport = move other
+            }
+        }
+        ctrl.active_via = .Some(move client)
+    }
+}
+
+test "retry helper retries transient errors and fails fast on permanent errors" {
+    let sched = BackoffSchedule.spaced(10).up_to(3u32)
+    let attempts: u64 = 0
+    let sleeps: Vec<u64> = []
+    let r1 = retry_if_with_sleep<u64, str>(
+        sched,
+        { =>
+            attempts += 1
+            if attempts < 3 {
+                Result<u64, str>.Err("transient")
+            } else {
+                Result<u64, str>.Ok(42)
+            }
+        },
+        { e => e == "transient" },
+        { ms => sleeps.push(ms) },
+    )
+    assert r1 == Result<u64, str>.Ok(42)
+    assert attempts == 3
+    assert sleeps.len() == 2
+    assert sleeps[0] == 10
+    assert sleeps[1] == 10
+
+    let perm_attempts: u64 = 0
+    let perm_sleeps: Vec<u64> = []
+    let r2 = retry_if_with_sleep<u64, str>(
+        sched,
+        { =>
+            perm_attempts += 1
+            Result<u64, str>.Err("permanent")
+        },
+        { e => e == "transient" },
+        { ms => perm_sleeps.push(ms) },
+    )
+    assert r2 == Result<u64, str>.Err("permanent")
+    assert perm_attempts == 1
+    assert perm_sleeps.is_empty()
+}
+
+test "build env with override preserves PATH and overrides YDOTOOL_SOCKET" {
+    provide { std.sys.Host } {
+        let env = build_env_with_override("YDOTOOL_SOCKET", "/tmp/test-ydotool.sock")
+        let has_path = false
+        let sock_count: u64 = 0
+        let sock_ok = false
+        for entry in env {
+            if std.text.upper(entry).starts_with("PATH=") {
+                has_path = true
+            }
+            if entry.starts_with("YDOTOOL_SOCKET=") {
+                sock_count += 1
+                if entry == "YDOTOOL_SOCKET=/tmp/test-ydotool.sock" {
+                    sock_ok = true
+                }
+            }
+        }
+        assert has_path
+        assert sock_count == 1
+        assert sock_ok
+    }
+}
+
+test "decodes exact rust state json schema fixture" {
+    let rust_json = """
+{
+  "app": "Thocky",
+  "version": 2,
+  "layoutId": "seeed-xiao-rp2040-1x1",
+  "activeLayerIdx": 0,
+  "selectedTarget": { "type": "key", "index": 0 },
+  "pinnedTarget": { "type": "key", "index": 0 },
+  "singleButtonMode": true,
+  "dockAutoHide": true,
+  "showAdvancedLabels": true,
+  "layers": [
+    {
+      "id": "via-layer-0",
+      "filename": "00_layer_0.py",
+      "name": "Layer 0",
+      "keys": [
+        {
+          "appGestures": "keepTap",
+          "label": "Copy",
+          "tap": { "label": "Copy", "qmkCode": 262, "steps": [{ "type": "key", "code": "CONTROL" }, { "type": "key", "code": "C" }] },
+          "doubleTap": { "label": "Cut", "qmkCode": 283, "steps": [] },
+          "termMs": 225,
+          "tdSlot": 1
+        }
+      ],
+      "encoder": {
+        "cw": { "label": "Vol +", "tap": { "label": "Vol +", "qmkCode": 169, "steps": [] }, "termMs": 200 },
+        "ccw": { "label": "Vol -", "tap": { "label": "Vol -", "qmkCode": 170, "steps": [] }, "termMs": 200 },
+        "press": { "label": "Mute", "tap": { "label": "Mute", "qmkCode": 168, "steps": [] }, "termMs": 200 }
+      }
+    }
+  ],
+  "viaMacros": [
+    {
+      "id": 0,
+      "steps": [
+        { "type": "text", "value": "hello" },
+        { "type": "delay", "ms": 150 },
+        { "type": "tap", "code": "ENTER" },
+        { "type": "mouse", "data": { "x": 10, "y": -5, "wheel": 2, "buttons": "LEFT_BUTTON" } },
+        { "type": "raw", "code": "custom()" }
+      ]
+    }
+  ]
+}
+"""
+    let ws = WorkspaceState.from_json_str(rust_json)?
+    assert ws.layout_id == "seeed-xiao-rp2040-1x1"
+    assert ws.single_button_mode
+    assert ws.dock_auto_hide
+    assert ws.show_advanced_labels
+    assert ws.pinned_target == .Some(SelectedTarget.Key { index: 0 })
+    assert ws.layers.len() == 1
+    let k0 = ws.layers[0].keys[0].clone()
+    assert k0.app_mode == .Some(AppGestureMode.KeepTap)
+    assert k0.tap.qmk_code == 0x0106u16
+    assert k0.double_tap.is_some()
+    assert k0.term_ms.as_u16() == 225u16
+    assert k0.td_slot == .Some(1u8)
+    assert ws.via_macros.len() == 16
+    assert ws.via_macros[0].steps.len() == 5
+}
+
+test "keycode tables match rust 1 to 1 counts and roundtrip" {
+    assert basic_keys().len() == 99
+    assert shortcut_keys().len() == 20
+    assert media_keys().len() == 12
+    assert layer_keys().len() == 14
+    assert macro_keys().len() == 16
+    assert mouse_keys().len() == 9
+    assert special_keys().len() == 5
+
+    // Evdev & QMK cross-lookup checks
+    assert lookup_linux_evdev_key(30u16) == .Some(("A", 0x0004u16))
+    assert lookup_linux_evdev_key(115u16) == .Some(("VOL_UP", 0x00A9u16))
+    assert lookup_linux_evdev_key(272u16) == .Some(("MOUSE_LEFT", 0x00D1u16))
+}
+
+test "named macro slots survive json roundtrip and hardware test action fires immediately" {
+    let ws = WorkspaceState.default()
+    let m0 = ws.via_macros[0].clone()
+    m0.name = "Deploy"
+    let _ = try { std.Vec.replace(mut ws.via_macros, 0, move m0)? } catch { std.NotFound {} => ViaMacroSlot { id: 0, steps: [] } }
+    let json = ws.to_json_pretty()
+    let back = WorkspaceState.from_json_str(json)?
+    assert back.via_macros[0].name == "Deploy"
+    assert back.via_macros[0].display_name() == "M0 · Deploy"
+
+    provide { std.sys.Host, PlatformNative } {
+        let ctrl = HardwareController.new(
+            AppConfig.default(),
+            DeviceDiscovery.Fake { scan: HardwareScan.empty() },
+            ViaTransportFactory.FakeMock { template: MockVial.new(1, 5, 3, false) },
+            ActionExecutor.Recording { rec: RecordingExecutor.new() },
+            DiagnosticLogger.noop(),
+        )
+        let events: Vec<HardwareEvent> = []
+        ctrl.handle_command(
+            HwCommand.TestAction {
+                action: GestureAction.new("Copy", 0x0106u16, [])
+                macros: []
+            },
+            mut events,
+        )
+        match ctrl.executor {
+            .Recording { rec } => {
+                assert rec.commands.len() == 1
+                assert rec.commands[0] == ["key", "29:1", "46:1", "46:0", "29:0"]
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "hardware controller keep tap suppresses tap replay and disconnects cleanly releasing held mods" {
+    provide { std.sys.Host, PlatformNative } {
+        let scan = HardwareScan.empty()
+        scan.via_hid_devices.push(ViaHidDevice {
+            path: "/dev/hidraw4"
+            name: "Adafruit MacroPad RP2040"
+            vid: 0x239Au16
+            pid: 0x0108u16
+            vendor: "Adafruit"
+            is_via_raw_hid: true
+            accessible: true
+        })
+
+        let ctrl = HardwareController.new(
+            AppConfig.default(),
+            DeviceDiscovery.Fake { scan: move scan },
+            ViaTransportFactory.FakeMock { template: MockVial.new(2, 5, 3, false) },
+            ActionExecutor.Recording { rec: RecordingExecutor.new() },
+            DiagnosticLogger.noop(),
+        )
+
+        let events: Vec<HardwareEvent> = []
+        ctrl.handle_command(HwCommand.ScanAndAutoConnect { notify_if_locked: false }, mut events)
+        assert ctrl.is_via_connected()
+
+        // KeepTap binding: Tap is onboard (must NOT fire on host); DoubleTap (Cut) and Hold (LCtrl) run on host
+        let entry = KeyEntry.simple("Copy", 0x0106u16, [])
+        entry.double_tap = .Some(GestureAction.new("Cut", 0x011Bu16, []))
+        entry.hold = .Some(GestureAction.new("LCtrl", 0x00E0u16, []))
+        entry.app_mode = .Some(AppGestureMode.KeepTap)
+        entry.term_ms = TappingTermMs.try_new(200u16)?
+        ctrl.handle_command(
+            HwCommand.SyncHostGestures {
+                bindings: [HostGestureBinding.for_workspace(1, 0, entry)]
+                macros: []
+            },
+            mut events,
+        )
+
+        // Single tap -> host must NOT execute anything (pad already emitted tap)
+        let t0: u64 = 10_000
+        set_mock_matrix_row(mut ctrl, 1, 0b0001u8)
+        ctrl.tick(t0, mut events)
+        set_mock_matrix_row(mut ctrl, 1, 0b0000u8)
+        ctrl.tick(t0 + 40, mut events)
+        ctrl.tick(t0 + 260, mut events)
+        match ctrl.executor {
+            .Recording { rec } => assert rec.commands.is_empty()
+            _ => assert false
+        }
+
+        // Hold -> presses LCtrl down, then abrupt USB disconnect -> must emit Disconnected & release LCtrl!
+        let t1 = t0 + 1000
+        set_mock_matrix_row(mut ctrl, 1, 0b0001u8)
+        ctrl.tick(t1, mut events)
+        ctrl.tick(t1 + 210, mut events)
+
+        events.clear()
+        set_mock_disconnect(mut ctrl)
+        ctrl.tick(t1 + 260, mut events)
+        assert !ctrl.is_via_connected()
+        let saw_disc = false
+        for ev in events {
+            if ev is .Disconnected { reconnecting: true, .. } {
+                saw_disc = true
+            }
+        }
+        assert saw_disc
+
+        match ctrl.executor {
+            .Recording { rec } => {
+                assert rec.commands.len() == 2
+                assert rec.commands[0] == ["key", "29:1"]
+                assert rec.commands[1] == ["key", "29:0"]
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "delight starter packs key story layer trap detector and legend svg" {
+    let ws = WorkspaceState.default()
+    assert starter_packs().len() == 4
+
+    // Apply single-switch starter pack
+    assert apply_starter_pack(mut ws, "single-switch") == .Some("Single-Switch Essentials")
+    assert ws.single_button_mode
+    let story = describe_entry_story(ws.layers[0].keys[0].clone())
+    assert story.contains("Tap sends Copy")
+    assert story.contains("Double tap sends Paste")
+    assert story.contains("Hold sends Undo")
+
+    // Layer trap detection: layer 1 has no return key after applying browser pack to layer 1
+    ws.active_layer_idx = 1
+    let _ = apply_starter_pack(mut ws, "browser")
+    ws.active_layer_idx = 0
+    assert find_layer_trap_target(ws, 0x5201u16) == .Some(1)
+    let added = add_layer_return_key(mut ws, 1)
+    assert added.is_some()
+    // Once return key is added on layer 1, no longer trapped!
+    assert find_layer_trap_target(ws, 0x5201u16).is_none()
+
+    // Printable SVG legend card renders valid SVG with layout & key labels
+    let svg = generate_legend_svg(ws)
+    assert svg.starts_with("<svg ")
+    assert svg.contains("Thocky Keycap Legend")
+    assert svg.contains("Copy")
+    assert svg.ends_with("</svg>\n")
+}
+
+test "windows config paths hid path validation and hid enumeration parsing" {
+    let win_src = MapConfigSource.new()
+    win_src.set("APPDATA", "C:\\Users\\user\\AppData\\Roaming")
+    win_src.set("LOCALAPPDATA", "C:\\Users\\user\\AppData\\Local")
+    win_src.set("TEMP", "C:\\Users\\user\\AppData\\Local\\Temp")
+
+    let wcfg = AppConfig.from_map_for_os(win_src, true)?
+    assert wcfg.state_path == .Some("C:\\Users\\user\\AppData\\Roaming\\Thocky\\state.json")
+    assert wcfg.log_path == .Some("C:\\Users\\user\\AppData\\Local\\Thocky\\thocky.log")
+    assert wcfg.gui_pid_path == "C:\\Users\\user\\AppData\\Local\\Thocky\\thocky-gui.pid"
+    assert wcfg.systemd_unit_path.is_none()
+    assert wcfg.ydotool_socket.is_none()
+
+    // Fallback to USERPROFILE + TEMP when APPDATA / LOCALAPPDATA are absent
+    let win_fb = MapConfigSource.new()
+    win_fb.set("USERPROFILE", "C:\\Users\\Bob")
+    win_fb.set("TEMP", "C:\\Temp")
+    let wcfg2 = AppConfig.from_map_for_os(win_fb, true)?
+    assert wcfg2.state_path == .Some("C:\\Users\\Bob\\AppData\\Roaming\\Thocky\\state.json")
+    assert wcfg2.log_path == .Some("C:\\Users\\Bob\\AppData\\Local\\Thocky\\thocky.log")
+    assert wcfg2.gui_pid_path == "C:\\Temp\\thocky-gui.pid"
+
+    // Validate Windows HID interface paths (both lowercase & uppercase)
+    let win_hid = "\\\\?\\hid#vid_239a&pid_0108&mi_01#7&123456&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+    let ok_win = HidrawPath.try_new(win_hid)?
+    assert ok_win.path == win_hid
+    let ok_win_upper = HidrawPath.try_new("\\\\?\\HID#VID_2886&PID_0042#0")?
+    assert ok_win_upper.path.starts_with("\\\\?\\HID#")
+
+    // Reject arbitrary Windows paths that are not HID device interfaces
+    let bad_win = try {
+        let _ = HidrawPath.try_new("C:\\Windows\\System32\\cmd.exe")?
+        false
+    } catch {
+        ViaError.InvalidHidrawPath { .. } => true
+        _ => false
+    }
+    assert bad_win
+
+    // Parse tab-separated HID enumeration output from both Windows and Linux backends
+    let sample = "$win_hid\t239A\t0108\t1\t1\tAdafruit MacroPad RP2040\n/dev/hidraw3\t2886\t0042\t1\t0\tSeeed XIAO RP2040\n"
+    let parsed = parse_hid_enumeration(sample)
+    assert parsed.len() == 2
+    assert parsed[0].path == win_hid
+    assert parsed[0].vid == 0x239Au16
+    assert parsed[0].pid == 0x0108u16
+    assert parsed[0].vendor == "Adafruit"
+    assert parsed[0].is_via_raw_hid
+    assert parsed[0].accessible
+    assert parsed[0].name == "Adafruit MacroPad RP2040"
+
+    assert parsed[1].path == "/dev/hidraw3"
+    assert parsed[1].vid == 0x2886u16
+    assert parsed[1].pid == 0x0042u16
+    assert parsed[1].vendor == "Seeed Studio"
+    assert parsed[1].is_via_raw_hid
+    assert !parsed[1].accessible
+}
+
+test "hardware controller auto connects windows hid device path cleanly" {
+    provide { std.sys.Host, PlatformNative } {
+        let win_hid = "\\\\?\\hid#vid_239a&pid_0108&mi_01#7&abcdef&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+        let scan = HardwareScan.empty()
+        scan.via_hid_devices.push(ViaHidDevice {
+            path: win_hid.clone()
+            name: "Adafruit MacroPad RP2040"
+            vid: 0x239Au16
+            pid: 0x0108u16
+            vendor: "Adafruit"
+            is_via_raw_hid: true
+            accessible: true
+        })
+
+        let ctrl = HardwareController.new(
+            AppConfig.default(),
+            DeviceDiscovery.Fake { scan: move scan },
+            ViaTransportFactory.FakeMock { template: MockVial.new(2, 5, 3, true) },
+            ActionExecutor.Recording { rec: RecordingExecutor.new() },
+            DiagnosticLogger.noop(),
+        )
+
+        let events: Vec<HardwareEvent> = []
+        ctrl.handle_command(HwCommand.ScanAndAutoConnect { notify_if_locked: false }, mut events)
+        assert ctrl.is_via_connected()
+        let connected_win = false
+        for ev in events {
+            if ev is .ViaConnected { info, .. } {
+                if info.path == win_hid && info.is_vial() {
+                    connected_win = true
+                }
+            }
+        }
+        assert connected_win
+    }
+}
+
+test "windows raw input enumeration parsing and mouse movement execution" {
+    let raw_in = "\\\\?\\HID#VID_239A&PID_0108&MI_00#7&123&0&0000#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}\t\\\\?\\HID#VID_239A&PID_0108&MI_00#7&123&0&0000#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}\t1\tRawInput Keyboard\n"
+    let evs = parse_evdev_enumeration(raw_in)
+    assert evs.len() == 1
+    assert evs[0].readable
+    assert evs[0].name == "RawInput Keyboard"
+    assert evs[0].path.contains("VID_239A")
+
+    provide { std.sys.Host, PlatformNative } {
+        let exec = ActionExecutor.Recording { rec: RecordingExecutor.new() }
+        execute_gesture_action(mut exec, GestureAction.new("Mouse Up", 0x00CDu16, []), false, [])?
+        execute_gesture_action(mut exec, GestureAction.new("Mouse Right", 0x00D0u16, []), false, [])?
+        execute_gesture_action(mut exec, GestureAction.new("Mouse Back", 0x00D4u16, []), false, [])?
+        match exec {
+            .Recording { rec } => {
+                assert rec.commands.len() == 3
+                assert rec.commands[0] == ["mousemove", "--", "0", "-20"]
+                assert rec.commands[1] == ["mousemove", "--", "20", "0"]
+                assert rec.commands[2] == ["click", "0xC3"]
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "native path parent handles windows backslash and nested directory creation" {
+    assert native_path_parent("C:\\Users\\user\\AppData\\Local\\Thocky\\thocky.log")
+        == .Some("C:\\Users\\user\\AppData\\Local\\Thocky")
+    assert native_path_parent("C:\\Users\\user\\AppData\\Roaming\\Thocky\\state.json")
+        == .Some("C:\\Users\\user\\AppData\\Roaming\\Thocky")
+    assert native_path_parent("/home/user/.config/thocky/state.json")
+        == .Some("/home/user/.config/thocky")
+    assert native_path_parent("thocky-gui.pid").is_none()
+
+    provide { std.sys.Host } {
+        let base = if std.os.windows() {
+            let tmp = std.sys.Env.var("TEMP") ?? "C:\\Temp"
+            std.path.join_in(std.path.PathFlavor.Windows, tmp, "thocky_win_nested_test_${std.sys.Process.pid()}")
+        } else {
+            "/tmp/thocky_win_nested_test_${std.sys.Process.pid()}"
+        }
+        let sep = if std.os.windows() { "\\" } else { "/" }
+        let state_file = "${base}${sep}sub_state${sep}state.json"
+        let log_file = "${base}${sep}sub_log${sep}thocky.log"
+        let pid_file = "${base}${sep}sub_pid${sep}thocky-gui.pid"
+
+        // Save twice to prove nested parent creation + atomic overwrite on Windows
+        let store = FileWorkspaceStore.new(state_file.clone())
+        let ws = WorkspaceState.default()
+        store.save(ws)?
+        ws.active_layer_idx = 1
+        store.save(ws)?
+        let reloaded = store.load()?
+        assert reloaded is .Some(w) && w.active_layer_idx == 1
+
+        let logger = DiagnosticLogger { path: .Some(log_file.clone()), max_bytes: 65_536 }
+        logger.init()
+        logger.log("hello windows")
+        let tail = logger.read_tail(10)
+        assert tail.contains("hello windows")
+
+        write_gui_pid(pid_file.clone())
+        assert std.sys.Fs.exists(pid_file)?
+        remove_gui_pid(pid_file.clone())
+
+        let _ = try { std.sys.Fs.remove(state_file)? } catch { _ => {} }
+        let _ = try { std.sys.Fs.remove(log_file)? } catch { _ => {} }
+    }
+}
+
+test "semver comparison github release parsing and sha256 verification" {
+    assert is_newer_version("0.3.0", "v0.3.1")
+    assert is_newer_version("0.3.0", "0.4.0")
+    assert is_newer_version("0.3.0", "1.0.0")
+    assert !is_newer_version("0.3.0", "v0.3.0")
+    assert !is_newer_version("0.3.1", "0.3.0")
+    assert !is_newer_version("0.3.0", "not-a-version")
+
+    let sample_json = """
+{
+  "tag_name": "v0.4.0",
+  "html_url": "https://github.com/CodePlue/thocky/releases/tag/v0.4.0",
+  "assets": [
+    {
+      "name": "thocky-windows-x64.exe",
+      "browser_download_url": "https://github.com/CodePlue/thocky/releases/download/v0.4.0/thocky-windows-x64.exe"
+    },
+    {
+      "name": "thocky-linux-x64",
+      "browser_download_url": "https://github.com/CodePlue/thocky/releases/download/v0.4.0/thocky-linux-x64"
+    },
+    {
+      "name": "SHA256SUMS.txt",
+      "browser_download_url": "https://github.com/CodePlue/thocky/releases/download/v0.4.0/SHA256SUMS.txt"
+    }
+  ]
+}
+"""
+    let win_rel = parse_github_release_json(sample_json, true)
+    assert win_rel is .Some(r) && r.tag_name == "v0.4.0" && r.asset_name == "thocky-windows-x64.exe"
+        && r.asset_url.ends_with("/thocky-windows-x64.exe")
+        && r.checksums_url is .Some(_)
+
+    let lin_rel = parse_github_release_json(sample_json, false)
+    assert lin_rel is .Some(r) && r.asset_name == "thocky-linux-x64"
+        && r.asset_url.ends_with("/thocky-linux-x64")
+
+    let sums = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  thocky-linux-x64\n"
+    assert parse_sha256sums(sums, "thocky-linux-x64") == .Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert parse_sha256sums(sums, "missing.exe").is_none()
+
+    provide { std.sys.Host, PlatformNative } {
+        let p = if std.os.windows() {
+            let tmp = std.sys.Env.var("TEMP") ?? "C:\\Temp"
+            std.path.join_in(std.path.PathFlavor.Windows, tmp, "thocky_sha256_test_${std.sys.Process.pid()}.bin")
+        } else {
+            "/tmp/thocky_sha256_test_${std.sys.Process.pid()}.bin"
+        }
+        std.sys.Fs.write(p, std.bytes.of_str("abc"))?
+        let digest = compute_file_sha256(p)
+        let _ = try { std.sys.Fs.remove(p)? } catch { _ => {} }
+        assert digest == .Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    }
+}
+
+test "config multi-user pid cache dir and update opt-out" {
+    let src = MapConfigSource.new()
+    src.set("HOME", "/home/testuser")
+    src.set("USER", "testuser")
+    src.set("THOCKY_NO_UPDATE_CHECK", "1")
+    let cfg = AppConfig.from_map_for_os(src, false)?
+    assert cfg.cache_dir == .Some("/home/testuser/.cache/thocky")
+    assert cfg.gui_pid_path == "/tmp/thocky-gui-testuser.pid"
+    assert !cfg.check_updates
+}

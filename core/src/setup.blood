@@ -1,0 +1,431 @@
+namespace thocky_core
+
+/// Installed at priority 70 so `TAG+="uaccess"` is evaluated BEFORE systemd's `73-seat-late.rules`.
+pub const UDEV_RULE_DEST: str = "/etc/udev/rules.d/70-thocky.rules"
+const LEGACY_UDEV_RULES: [str; 3] = [
+    "/etc/udev/rules.d/99-thocky-rp2040.rules",
+    "/etc/udev/rules.d/70-macroforge.rules",
+    "/etc/udev/rules.d/99-macroforge-rp2040.rules",
+]
+
+pub const EMBEDDED_UDEV_RULES: str = """
+# Thocky: Non-root QMK / VIA / Vial Raw HID (/dev/hidraw*) & built-in virtual input (/dev/uinput)
+# Uses uaccess (systemd-logind / elogind seat ACLs) + group users (MODE=0660) — never world-writable 0666.
+
+# Universal Vial firmware match (works for any Vial board regardless of VID/PID)
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{serial}=="*vial:f64c2b3c*", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="udev-acl"
+
+# Popular QMK / VIA keyboard & macropad USB vendors
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="239a", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="udev-acl"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="2886", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="udev-acl"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="2e8a", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="udev-acl"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="feed", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="udev-acl"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3434", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="udev-acl"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="cb10", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="udev-acl"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="8d1d", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="udev-acl"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3297", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="udev-acl"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="ca04", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="udev-acl"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="4273", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="udev-acl"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="320f", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="udev-acl"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="574c", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="udev-acl"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="359b", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="udev-acl"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="4250", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="udev-acl"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="4d44", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="udev-acl"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="31e3", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="udev-acl"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="19f5", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="udev-acl"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3151", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="udev-acl"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3367", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="udev-acl"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="4b42", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="udev-acl"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="03a8", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="udev-acl"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3496", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="udev-acl"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="342d", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="udev-acl"
+
+# Built-in virtual keyboard/mouse input (/dev/uinput) for host gestures (zero external daemons)
+KERNEL=="uinput", SUBSYSTEM=="misc", OPTIONS+="static_node=uinput", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="udev-acl"
+"""
+
+/// Crisp Thocky obsidian keycap + glowing coral-amber MX cross-stem & acoustic ring SVG icon.
+pub const APP_ICON_SVG: str = """
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#22232b"/>
+      <stop offset="100%" stop-color="#121318"/>
+    </linearGradient>
+    <linearGradient id="capTop" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#2e303a"/>
+      <stop offset="100%" stop-color="#1b1c22"/>
+    </linearGradient>
+    <linearGradient id="glow" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ff6b4a"/>
+      <stop offset="100%" stop-color="#ff9f43"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bg)" stroke="#383a47" stroke-width="2.5"/>
+  <rect x="12" y="12" width="104" height="104" rx="22" fill="none" stroke="#2a2c36" stroke-width="1.5"/>
+  <path d="M26 78 L34 36 C36 28 42 24 50 24 L78 24 C86 24 92 28 94 36 L102 78 C104 90 96 100 84 100 L44 100 C32 100 24 90 26 78 Z" fill="#0f1014" stroke="#353744" stroke-width="2"/>
+  <rect x="33" y="27" width="62" height="54" rx="14" fill="url(#capTop)" stroke="#444757" stroke-width="1.8"/>
+  <circle cx="64" cy="54" r="19" fill="none" stroke="url(#glow)" stroke-width="4"/>
+  <path d="M55 48 L60 48 L60 43 L68 43 L68 48 L73 48 L73 56 L68 56 L68 61 L60 61 L60 56 L55 56 Z" transform="rotate(45 64 52)" fill="url(#glow)"/>
+</svg>
+"""
+
+/// AppStream metainfo XML so Thocky integrates cleanly with GNOME Software, KDE Discover, and system search.
+pub const APPSTREAM_METAINFO_XML: str = """
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.codeplue.Thocky</id>
+  <name>Thocky</name>
+  <summary>Modern, ergonomic native configurator for VIA and Vial keyboards &amp; macropads</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <description>
+    <p>
+      Thocky is a fast, native, zero-browser desktop alternative to VIA and Vial.
+      Configure keymaps, layers, tap/double-tap/hold gestures, named macros, and live
+      hold-rhythm timing directly over USB HID without WebHID, Chrome, or Electron.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.codeplue.Thocky.desktop</launchable>
+  <url type="homepage">https://codeplue.github.io/thocky/</url>
+  <url type="bugtracker">https://github.com/CodePlue/thocky/issues</url>
+  <categories>
+    <category>Utility</category>
+    <category>Settings</category>
+    <category>HardwareSettings</category>
+  </categories>
+  <keywords>
+    <keyword>keyboard</keyword>
+    <keyword>macropad</keyword>
+    <keyword>via</keyword>
+    <keyword>vial</keyword>
+    <keyword>qmk</keyword>
+    <keyword>macro</keyword>
+    <keyword>remap</keyword>
+  </keywords>
+  <content_rating type="oars-1.1" />
+</component>
+"""
+
+/// Executed internally via `pkexec <thocky> --install-udev` on Linux.
+/// Dynamically discovers connected VIA/Vial boards, writes udev rules at priority 70,
+/// reloads & triggers udevadm, and waits for permissions to settle.
+/// On Windows, VIA Raw HID & SendInput work natively without elevation.
+pub fn install_udev_rules_as_root() -> Result<str, str> needs { std.sys.Fs, std.sys.Process, PlatformNative } {
+    if std.os.windows() {
+        return Result<str, str>.Ok("Windows supports VIA Raw HID and SendInput natively — no udev rules needed.")
+    }
+    let buf = std.bytes.Bytes.with_capacity(2048)
+    buf.push_str(EMBEDDED_UDEV_RULES)
+    let devs = list_via_hidraw_devices()
+    for dev in devs {
+        if dev.is_via_raw_hid && dev.vid != 0u16 {
+            let vid_hex = hex4_lower(dev.vid)
+            let pid_hex = hex4_lower(dev.pid)
+            buf.push_str("\n# Detected VIA board: ${dev.name} (0x$vid_hex:0x$pid_hex)\n")
+            buf.push_str("KERNEL==\"hidraw*\", SUBSYSTEM==\"hidraw\", ATTRS{idVendor}==\"$vid_hex\", ATTRS{idProduct}==\"$pid_hex\", MODE=\"0660\", GROUP=\"users\", TAG+=\"uaccess\", TAG+=\"udev-acl\"\n")
+        }
+    }
+    let rules_str = try { buf.to_str()? } catch { std.Malformed { .. } => EMBEDDED_UDEV_RULES }
+    try {
+        std.sys.Fs.write(UDEV_RULE_DEST, std.bytes.of_str(rules_str))?
+    } catch {
+        std.sys.IoError { kind, .. } => return Result<str, str>.Err("Failed writing $UDEV_RULE_DEST: ${kind.message()}")
+    }
+    for legacy in LEGACY_UDEV_RULES {
+        let _ = try { std.sys.Fs.remove(legacy)? } catch { std.sys.IoError { .. } => {} }
+    }
+
+    let _ = run_best_effort("modprobe", ["uinput"], 3_000_000_000)
+    let _ = run_best_effort("udevadm", ["control", "--reload-rules"], 5_000_000_000)
+    let _ = run_best_effort("udevadm", ["trigger", "--subsystem-match=hidraw", "--action=add"], 5_000_000_000)
+    let _ = run_best_effort("udevadm", ["trigger", "--subsystem-match=misc", "--sysname-match=uinput", "--action=add"], 5_000_000_000)
+    let _ = run_best_effort("udevadm", ["settle", "--timeout=5"], 6_000_000_000)
+
+    Result<str, str>.Ok("Hardware access unlocked (/dev/hidraw* & /dev/uinput).")
+}
+
+priv fn run_best_effort(program: str, move args: Vec<str>, timeout_ns: u64) -> bool needs { std.sys.Process } {
+    try {
+        let out = std.sys.Process.run_status(std.sys.Command {
+            program: program.clone()
+            args: move args
+            cwd: ""
+            env: .None
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns
+        })?
+        match out.status {
+            .Code { code: 0u8 } => true
+            _ => false
+        }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn hex4_lower(v: u16) -> str {
+    let hex: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    let b = std.bytes.Bytes.with_capacity(4)
+    let shifts: [u16; 4] = [12u16, 8u16, 4u16, 0u16]
+    for s in shifts {
+        let idx = ((v >> s) & 0x0Fu16).to_u64()
+        b.push_str(hex[idx])
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => "0000" }
+}
+
+/// Zero-terminal graphical privilege prompt (`pkexec <self_path> --install-udev`) on Linux.
+/// No-op success on Windows where Raw HID and SendInput work natively.
+pub fn trigger_graphical_udev_unlock() -> Result<str, str> needs { std.sys.Process } {
+    if std.os.windows() {
+        return Result<str, str>.Ok("Windows supports VIA Raw HID and SendInput natively.")
+    }
+    let exe = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { kind, .. } => return Result<str, str>.Err("Could not locate binary: ${kind.message()}")
+    }
+    let cmd = std.sys.Command {
+        program: "pkexec"
+        args: [exe.clone(), "--install-udev"]
+        cwd: ""
+        env: .None
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 0
+    }
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => return Result<str, str>.Err("Could not open OS password dialog (pkexec): ${kind.message()}. Run: sudo \"$exe\" --install-udev")
+    }
+    match out.status {
+        .Code { code: 0u8 } => Result<str, str>.Ok("Hardware access unlocked! Connecting automatically…")
+        .Code { code: 126u8 } | .Code { code: 127u8 } => Result<str, str>.Err("Permission prompt cancelled.")
+        .Code { code } => Result<str, str>.Err("Unlock exited with code $code: ${out.stderr.trim()}")
+        _ => Result<str, str>.Err("Unlock interrupted.")
+    }
+}
+
+priv fn xdg_autostart_path() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("XDG_CONFIG_HOME") {
+        .Some(d) if !d.trim().is_empty() => .Some(std.path.join(d.trim(), "autostart/thocky-daemon.desktop"))
+        _ => match std.sys.Env.var("HOME") {
+            .Some(h) if !h.trim().is_empty() => .Some(std.path.join(h.trim(), ".config/autostart/thocky-daemon.desktop"))
+            _ => .None
+        }
+    }
+}
+
+priv fn xdg_data_home() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("XDG_DATA_HOME") {
+        .Some(d) if !d.trim().is_empty() => .Some(d.trim())
+        _ => match std.sys.Env.var("HOME") {
+            .Some(h) if !h.trim().is_empty() => .Some(std.path.join(h.trim(), ".local/share"))
+            _ => .None
+        }
+    }
+}
+
+priv fn standard_user_install_path() -> Option<str> needs { std.sys.Env } {
+    if std.os.windows() {
+        match std.sys.Env.var("LOCALAPPDATA") {
+            .Some(d) if !d.trim().is_empty() =>
+                .Some(std.path.join_in(std.path.PathFlavor.Windows, d.trim(), "Programs\\Thocky\\thocky.exe"))
+            _ => .None
+        }
+    } else {
+        match std.sys.Env.var("XDG_BIN_HOME") {
+            .Some(d) if !d.trim().is_empty() => .Some(std.path.join(d.trim(), "thocky"))
+            _ => match std.sys.Env.var("HOME") {
+                .Some(h) if !h.trim().is_empty() => .Some(std.path.join(h.trim(), ".local/bin/thocky"))
+                _ => .None
+            }
+        }
+    }
+}
+
+/// Check whether login autostart is enabled (Windows HKCU\...\Run or Linux XDG autostart).
+pub fn is_autostart_enabled() -> bool needs { std.sys.Env, std.sys.Fs, PlatformNative } {
+    let native = PlatformNative.autostart_get()
+    if native >= 0 {
+        return native != 0
+    }
+    match xdg_autostart_path() {
+        .Some(p) => try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+        .None => false
+    }
+}
+
+/// Enable or disable zero-dependency login autostart for the background gesture daemon.
+/// Uses HKCU\Software\Microsoft\Windows\CurrentVersion\Run on Windows and XDG autostart on Linux.
+pub fn set_autostart_enabled(enabled: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, PlatformNative } {
+    let exe = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "" }
+    let native = PlatformNative.autostart_set(
+        if enabled { 1 } else { 0 },
+        std.bytes.of_str(exe),
+    )
+    if native >= 0 {
+        return native != 0
+    }
+    let .Some(path) = xdg_autostart_path() else { return false }
+    if !enabled {
+        let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => {} }
+        return true
+    }
+    if exe.is_empty() {
+        return false
+    }
+    if native_path_parent(path) is .Some(dir) {
+        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => {} }
+    }
+    let exec_cmd = if exe.contains(" ") { "\"$exe\"" } else { exe }
+    let desktop = "[Desktop Entry]\nType=Application\nName=Thocky Gesture Daemon\nComment=Background multi-gesture runner for VIA & Vial boards\nTryExec=$exec_cmd\nExec=$exec_cmd --daemon\nIcon=$APP_ID\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(desktop))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn write_linux_desktop_metadata(exe: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(data_dir) = xdg_data_home() else { return false }
+    let icon_dir = std.path.join(data_dir, "icons/hicolor/scalable/apps")
+    let icon_path = std.path.join(icon_dir, "$APP_ID.svg")
+    let app_dir = std.path.join(data_dir, "applications")
+    let app_path = std.path.join(app_dir, "$APP_ID.desktop")
+    let meta_dir = std.path.join(data_dir, "metainfo")
+    let meta_path = std.path.join(meta_dir, "$APP_ID.metainfo.xml")
+
+    let existed = try { std.sys.Fs.exists(app_path)? } catch { std.sys.IoError { .. } => false }
+
+    let _ = try { std.sys.Fs.make_dir_all(icon_dir)? } catch { std.sys.IoError { .. } => {} }
+    let _ = try { std.sys.Fs.write(icon_path, std.bytes.of_str(APP_ICON_SVG))? } catch { std.sys.IoError { .. } => {} }
+
+    let _ = try { std.sys.Fs.make_dir_all(meta_dir)? } catch { std.sys.IoError { .. } => {} }
+    let _ = try { std.sys.Fs.write(meta_path, std.bytes.of_str(APPSTREAM_METAINFO_XML))? } catch { std.sys.IoError { .. } => {} }
+
+    let _ = try { std.sys.Fs.make_dir_all(app_dir)? } catch { std.sys.IoError { .. } => {} }
+    let exec_cmd = if exe.contains(" ") { "\"$exe\"" } else { exe }
+    let entry = "[Desktop Entry]\nType=Application\nVersion=1.0\nName=Thocky\nGenericName=Keyboard & MacroPad Studio\nComment=Modern, ergonomic native configurator for VIA and Vial keyboards & macropads\nTryExec=$exec_cmd\nExec=$exec_cmd\nIcon=$APP_ID\nTerminal=false\nCategories=Utility;Settings;HardwareSettings;\nKeywords=keyboard;macropad;via;vial;qmk;macro;remap;hid;thocky;\nStartupWMClass=thocky\n"
+    let _ = try { std.sys.Fs.write(app_path, std.bytes.of_str(entry))? } catch { std.sys.IoError { .. } => {} }
+
+    // Best-effort refresh of system desktop & icon caches so Thocky shows up immediately in search
+    let _ = run_best_effort("update-desktop-database", [app_dir], 3_000_000_000)
+    let _ = run_best_effort("gtk-update-icon-cache", ["-q", "-t", "-f", std.path.join(data_dir, "icons/hicolor")], 3_000_000_000)
+
+    !existed
+}
+
+/// Silently & idempotently install desktop launcher icon, AppStream metadata, `.desktop`/`.lnk`,
+/// Windows Add/Remove Programs registration, and first-launch login autostart.
+pub fn ensure_desktop_integration() needs { std.sys.Env, std.sys.Fs, std.sys.Process, PlatformNative } {
+    let exe = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => return }
+    let lower_exe = std.text.lower(exe)
+    // Skip when running temporary blood test binaries under /tmp, Windows Temp, or blood_test
+    if lower_exe.contains("/tmp/") || lower_exe.contains("\\temp\\") || lower_exe.contains("blood_test") {
+        return
+    }
+    let first_launch = true
+    if std.os.windows() {
+        if std.sys.Env.var("APPDATA") is .Some(appdata) {
+            let trimmed = appdata.trim()
+            if !trimmed.is_empty() {
+                let lnk = std.path.join_in(
+                    std.path.PathFlavor.Windows,
+                    trimmed,
+                    "Microsoft\\Windows\\Start Menu\\Programs\\Thocky.lnk",
+                )
+                let exists = try { std.sys.Fs.exists(lnk)? } catch { std.sys.IoError { .. } => false }
+                if exists {
+                    first_launch = false
+                }
+            }
+        }
+        let _ = PlatformNative.register_uninstall(
+            std.bytes.of_str(exe),
+            std.bytes.of_str(APP_VERSION),
+        )
+    } else if std.os.linux() {
+        first_launch = write_linux_desktop_metadata(exe)
+    }
+    // Enable background gesture daemon autostart automatically on first launch only
+    // so explicitly toggling it off in Settings is respected on subsequent launches.
+    if first_launch && !is_autostart_enabled() {
+        let _ = set_autostart_enabled(true)
+    }
+}
+
+/// Explicit self-installer (`thocky --install`): copies binary into the standard per-user app
+/// location (`%LOCALAPPDATA%\Programs\Thocky\thocky.exe` on Windows, `~/.local/bin/thocky` on Linux)
+/// and registers Start Menu / `.desktop` / AppStream / Add-Remove Programs metadata.
+pub fn install_app() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, PlatformNative } {
+    let self_exe = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { kind, .. } => return Result<str, str>.Err("Could not determine executable path: ${kind.message()}")
+    }
+    let target = match standard_user_install_path() {
+        .Some(t) => t
+        .None => self_exe.clone()
+    }
+    if target != self_exe {
+        if native_path_parent(target) is .Some(dir) {
+            try {
+                std.sys.Fs.make_dir_all(dir)?
+            } catch {
+                std.sys.IoError { kind, .. } => return Result<str, str>.Err("Failed creating install dir $dir: ${kind.message()}")
+            }
+        }
+        let bytes = try {
+            std.sys.Fs.read(self_exe)?
+        } catch {
+            std.sys.IoError { kind, .. } => return Result<str, str>.Err("Failed reading binary: ${kind.message()}")
+        }
+        let _ = PlatformNative.daemon_stop()
+        try {
+            std.sys.Fs.write(target, bytes)?
+        } catch {
+            std.sys.IoError { kind, .. } => return Result<str, str>.Err("Failed installing to $target: ${kind.message()}")
+        }
+        if !std.os.windows() {
+            let _ = run_best_effort("chmod", ["+x", target.clone()], 3_000_000_000)
+        }
+    }
+
+    if std.os.windows() {
+        let _ = PlatformNative.register_uninstall(
+            std.bytes.of_str(target),
+            std.bytes.of_str(APP_VERSION),
+        )
+    } else if std.os.linux() {
+        let _ = write_linux_desktop_metadata(target)
+    }
+    Result<str, str>.Ok("Installed Thocky v$APP_VERSION to $target")
+}
+
+/// Clean uninstaller (`thocky --uninstall`): stops daemon, removes autostart, desktop metadata,
+/// Start Menu shortcut, and Windows Add/Remove Programs entry (preserving user state.json).
+pub fn uninstall_app() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, PlatformNative } {
+    let _ = PlatformNative.daemon_stop()
+    let _ = set_autostart_enabled(false)
+
+    if std.os.windows() {
+        let _ = PlatformNative.unregister_uninstall()
+    } else if std.os.linux() {
+        if xdg_data_home() is .Some(data_dir) {
+            let app_dir = std.path.join(data_dir, "applications")
+            let _ = try { std.sys.Fs.remove(std.path.join(app_dir, "$APP_ID.desktop"))? } catch { std.sys.IoError { .. } => {} }
+            let _ = try { std.sys.Fs.remove(std.path.join(data_dir, "icons/hicolor/scalable/apps/$APP_ID.svg"))? } catch { std.sys.IoError { .. } => {} }
+            let _ = try { std.sys.Fs.remove(std.path.join(data_dir, "metainfo/$APP_ID.metainfo.xml"))? } catch { std.sys.IoError { .. } => {} }
+            let _ = run_best_effort("update-desktop-database", [app_dir], 3_000_000_000)
+        }
+        if standard_user_install_path() is .Some(bin) {
+            let _ = try { std.sys.Fs.remove(bin)? } catch { std.sys.IoError { .. } => {} }
+        }
+    }
+    Result<str, str>.Ok("Uninstalled Thocky desktop integration (user profiles in config folder were preserved).")
+}

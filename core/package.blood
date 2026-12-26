@@ -1,0 +1,22 @@
+Package {
+    name: "thocky_core"
+    version: "0.3.0"
+    entry: "thocky_core.main"
+    ffi: .Some { value: Ffi {
+        symbols: ["thocky_*"]
+        common: Link { include_dirs: ["native"] }
+        linux: Link {
+            c_sources: ["native/thocky_platform_linux.c"]
+            c_flags: ["-std=c11"]
+        }
+        windows: Link {
+            c_sources: ["native/thocky_platform_win.c"]
+            c_flags: ["-std=c11", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS", "-D_CRT_SECURE_NO_WARNINGS"]
+            libs: ["hid", "setupapi", "user32", "advapi32", "ole32", "kernel32", "winhttp"]
+        }
+        macos: Link {
+            c_sources: ["native/thocky_platform_stub.c"]
+            c_flags: ["-std=c11"]
+        }
+    } }
+}

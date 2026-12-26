@@ -1,0 +1,104 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.3.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood toolchain
+        shell: pwsh
+        run: |
+          irm https://raw.githubusercontent.com/anomalyco/blood/main/install.ps1 | iex
+          "$HOME\.blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - name: Build Thocky Windows GUI & Daemon
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          blood build thocky_app.main --release -o dist\thocky-windows-x64.exe
+          blood build thocky_core.main --release -o dist\thocky-daemon-windows-x64.exe
+
+      - name: Build Windows Per-User Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $tag = if ("${{ inputs.tag }}") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $ver = $tag.TrimStart("v")
+          iscc /DMyAppVersion="$ver" packaging\windows\thocky.iss
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: |
+            dist/thocky-windows-x64.exe
+            dist/thocky-daemon-windows-x64.exe
+            dist/Thocky-Setup-x64.exe
+
+  build-linux:
+    name: Build Linux x64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood toolchain
+        shell: bash
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/main/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Build Thocky Linux Daemon (and GUI when pkg/ui Linux links)
+        shell: bash
+        run: |
+          mkdir -p dist
+          blood build thocky_core.main --release -o dist/thocky-daemon-linux-x64
+          if blood build thocky_app.main --release -o dist/thocky-linux-x64; then
+            TAG="${{ inputs.tag || github.ref_name }}"
+            VER="${TAG#v}"
+            chmod +x packaging/linux/build-deb.sh
+            ./packaging/linux/build-deb.sh dist/thocky-linux-x64 "$VER" amd64
+          else
+            echo "Note: Linux GUI binary skipped on this Blood toolchain; publishing daemon binary."
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-artifacts
+          path: dist/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: Thocky ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: release-assets/*

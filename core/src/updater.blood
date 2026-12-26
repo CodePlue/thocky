@@ -1,0 +1,337 @@
+namespace thocky_core
+
+/// Parsed semantic version (`major.minor.patch`).
+@derive(Copy, Eq)
+pub struct SemVer {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+}
+
+/// Information about a GitHub Release returned by `/repos/<owner>/<repo>/releases/latest`.
+@derive(Eq)
+pub struct ReleaseInfo {
+    pub tag_name: str
+    pub version: str
+    pub html_url: str
+    pub asset_name: str
+    pub asset_url: str
+    pub checksums_url: Option<str>
+}
+
+/// Result of checking GitHub Releases for a newer version of Thocky.
+@derive(Eq)
+pub enum UpdateCheckResult {
+    UpToDate { pub current: str }
+    Available { pub release: ReleaseInfo }
+    Failed { pub reason: str }
+}
+
+/// Parse `"v0.4.2"` or `"0.4.2-beta.1"` into `SemVer`.
+pub fn parse_semver(raw: str) -> Option<SemVer> {
+    let s = raw.trim().clone()
+    if s.starts_with("v") || s.starts_with("V") {
+        s = s[1..s.len()].clone()
+    }
+    // Strip pre-release (`-...`) or build metadata (`+...`)
+    let clean = s.clone()
+    let i: u64 = 0
+    let bs = std.bytes.of_str(s)
+    while i < bs.len() {
+        if bs[i] == '-' || bs[i] == '+' {
+            clean = s[0..i].clone()
+            break
+        }
+        i += 1
+    }
+    let parts = split_char(clean, '.')
+    if parts.len() < 2 || parts.len() > 3 {
+        return .None
+    }
+    let major = try { std.num.parse_u64(parts[0])? } catch { _ => return .None }
+    let minor = try { std.num.parse_u64(parts[1])? } catch { _ => return .None }
+    let patch: u64 = if parts.len() == 3 {
+        try { std.num.parse_u64(parts[2])? } catch { _ => return .None }
+    } else {
+        0
+    }
+    .Some(SemVer { major, minor, patch })
+}
+
+/// Return true strictly when `candidate` is a newer semantic version than `current`.
+pub fn is_newer_version(current: str, candidate: str) -> bool {
+    let .Some(cur) = parse_semver(current) else { return false }
+    let .Some(cand) = parse_semver(candidate) else { return false }
+    if cand.major != cur.major { return cand.major > cur.major }
+    if cand.minor != cur.minor { return cand.minor > cur.minor }
+    cand.patch > cur.patch
+}
+
+/// Expected GitHub Release asset name for the given OS.
+pub fn expected_release_asset_name(is_windows: bool) -> str {
+    if is_windows { "thocky-windows-x64.exe" } else { "thocky-linux-x64" }
+}
+
+/// Parse GitHub Releases API JSON (`/releases/latest`) for a target OS.
+pub fn parse_github_release_json(json_str: str, is_windows: bool) -> Option<ReleaseInfo> {
+    let tag_name = extract_json_string_field(json_str, "tag_name")?
+    if tag_name.is_empty() {
+        return .None
+    }
+    let version = if tag_name.starts_with("v") || tag_name.starts_with("V") {
+        tag_name[1..tag_name.len()].clone()
+    } else {
+        tag_name.clone()
+    }
+    let html_url = extract_json_string_field(json_str, "html_url") ?? "$GITHUB_URL/releases/latest"
+    let want_asset = expected_release_asset_name(is_windows)
+
+    let asset_url = find_release_asset_url(json_str, want_asset) ?? ""
+    let checksums_url = find_release_asset_url(json_str, "SHA256SUMS.txt")
+
+    .Some(ReleaseInfo {
+        tag_name: move tag_name
+        version: move version
+        html_url: move html_url
+        asset_name: move want_asset
+        asset_url: move asset_url
+        checksums_url: move checksums_url
+    })
+}
+
+/// Parse a `SHA256SUMS.txt` file and return the lowercase 64-hex digest for `asset_name`.
+pub fn parse_sha256sums(sums_text: str, asset_name: str) -> Option<str> {
+    let lines = split_lines_raw(sums_text)
+    for line in lines {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        // Format: `<64 hex chars>  <filename>` or `<64 hex chars> *<filename>`
+        if t.len() < 66 { continue }
+        let hash = std.text.lower(t[0..64])
+        let rest = t[64..t.len()].trim()
+        if rest.starts_with("*") {
+            rest = rest[1..rest.len()].trim()
+        }
+        if rest == asset_name || rest.ends_with("/$asset_name") || rest.ends_with("\\$asset_name") {
+            return .Some(move hash)
+        }
+    }
+    .None
+}
+
+/// Query GitHub Releases for the latest Thocky release.
+pub fn check_for_update(current_version: str) -> UpdateCheckResult needs { PlatformNative } {
+    let url = "https://api.github.com/repos/$GITHUB_REPO/releases/latest"
+    let buf = zero_vec_u8(65_536)
+    let n = PlatformNative.http_get(std.bytes.of_str(url), mut buf)
+    if n <= 0 {
+        return .Failed { reason: "Could not reach GitHub Releases." }
+    }
+    let body = std.text.from_utf8_lossy(buf[0..n.to_u64()])
+    let .Some(rel) = parse_github_release_json(body, std.os.windows()) else {
+        return .Failed { reason: "No published release found yet." }
+    }
+    if is_newer_version(current_version, rel.version) {
+        .Available { release: move rel }
+    } else {
+        .UpToDate { current: current_version.clone() }
+    }
+}
+
+/// Compute lowercase 64-char SHA-256 hex digest of a local file via native C RFC 6234 hasher.
+pub fn compute_file_sha256(path: str) -> Option<str> needs { PlatformNative } {
+    let out = zero_vec_u8(64)
+    let n = PlatformNative.file_sha256(std.bytes.of_str(path), mut out)
+    if n != 64 {
+        return .None
+    }
+    .Some(std.text.from_utf8_lossy(out))
+}
+
+priv fn zero_vec_u8(len: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let i: u64 = 0
+    while i < len {
+        v.push(0u8)
+        i += 1
+    }
+    v
+}
+
+/// Download the release asset, verify SHA-256 when `SHA256SUMS.txt` is published,
+/// atomically swap the running executable, and optionally relaunch the GUI.
+pub fn download_and_apply_update(
+    release: ReleaseInfo,
+    cache_dir: Option<str>,
+    relaunch_gui: bool,
+) -> Result<str, str> needs { std.sys.Fs, PlatformNative } {
+    if release.asset_url.is_empty() {
+        return Result<str, str>.Err("Release ${release.tag_name} does not contain ${release.asset_name}. Download manually from ${release.html_url}")
+    }
+    let flavor = if std.os.windows() { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
+    let base_dir = match cache_dir {
+        .Some(d) => std.path.join_in(flavor, d, "updates")
+        .None => if std.os.windows() { "thocky-updates" } else { "/tmp/thocky-updates" }
+    }
+    let _ = try { std.sys.Fs.make_dir_all(base_dir)? } catch { std.sys.IoError { .. } => {} }
+
+    let staged = std.path.join_in(flavor, base_dir, "${release.asset_name}.download")
+    let dl_rc = PlatformNative.http_download_file(
+        std.bytes.of_str(release.asset_url),
+        std.bytes.of_str(staged),
+    )
+    if dl_rc != 0 {
+        return Result<str, str>.Err("Failed downloading ${release.asset_name} from GitHub Releases.")
+    }
+
+    // Verify SHA-256 integrity whenever SHA256SUMS.txt is attached to the release
+    if release.checksums_url is .Some(sums_url) {
+        let sbuf = zero_vec_u8(16_384)
+        let sn = PlatformNative.http_get(std.bytes.of_str(sums_url), mut sbuf)
+        if sn > 0 {
+            let sums_txt = std.text.from_utf8_lossy(sbuf[0..sn.to_u64()])
+            if parse_sha256sums(sums_txt, release.asset_name) is .Some(expected) {
+                let actual_opt = compute_file_sha256(staged)
+                if actual_opt is .Some(actual) {
+                    if actual != expected {
+                        let _ = try { std.sys.Fs.remove(staged)? } catch { std.sys.IoError { .. } => {} }
+                        return Result<str, str>.Err("Checksum mismatch for ${release.asset_name} — aborted update.")
+                    }
+                }
+            }
+        }
+    }
+
+    let apply_rc = PlatformNative.apply_self_update(
+        std.bytes.of_str(staged),
+        if relaunch_gui { 1 } else { 0 },
+    )
+    if apply_rc != 0 {
+        return Result<str, str>.Err("Could not replace binary (check folder write permissions). Staged file: $staged")
+    }
+    Result<str, str>.Ok("Updated to ${release.tag_name}!")
+}
+
+// ── Lightweight JSON & String Helpers (Zero External Dependencies) ──────
+
+priv fn split_char(s: str, delim: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let bs = std.bytes.of_str(s)
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < bs.len() {
+        if bs[i] == delim {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(s[start..bs.len()].clone())
+    out
+}
+
+priv fn split_lines_raw(s: str) -> Vec<str> {
+    split_char(s, '\n')
+}
+
+priv fn find_substr_from(hay: str, needle: str, from: u64) -> Option<u64> {
+    let hb = std.bytes.of_str(hay)
+    let nb = std.bytes.of_str(needle)
+    if nb.len() == 0 { return .Some(from) }
+    if nb.len() > hb.len() || from >= hb.len() { return .None }
+    let limit = hb.len() - nb.len()
+    let i = from
+    while i <= limit {
+        let ok = true
+        let j: u64 = 0
+        while j < nb.len() {
+            if hb[i + j] != nb[j] {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_json_str_at(s: str, quote_pos: u64) -> Option<(str, u64)> {
+    let bs = std.bytes.of_str(s)
+    if quote_pos >= bs.len() || bs[quote_pos] != '"' { return .None }
+    let out = std.bytes.Bytes.with_capacity(64)
+    let i = quote_pos + 1
+    while i < bs.len() {
+        let b = bs[i]
+        if b == '"' {
+            let txt = try { out.to_str()? } catch { std.Malformed { .. } => return .None }
+            return .Some((move txt, i + 1))
+        }
+        if b == '\\' && i + 1 < bs.len() {
+            i += 1
+            let esc = bs[i]
+            match esc {
+                '"' => out.push_byte('"')
+                '\\' => out.push_byte('\\')
+                '/' => out.push_byte('/')
+                'n' => out.push_byte('\n')
+                'r' => out.push_byte('\r')
+                't' => out.push_byte('\t')
+                _ => out.push_byte(esc)
+            }
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn extract_json_string_field_from(json: str, field: str, from: u64) -> Option<(str, u64)> {
+    let key = "\"$field\""
+    let bs = std.bytes.of_str(json)
+    let search = from
+    while true {
+        let .Some(pos) = find_substr_from(json, key, search) else { return .None }
+        let p = pos + key.len()
+        while p < bs.len() && (bs[p] == ' ' || bs[p] == '\t' || bs[p] == '\r' || bs[p] == '\n') {
+            p += 1
+        }
+        if p < bs.len() && bs[p] == ':' {
+            p += 1
+            while p < bs.len() && (bs[p] == ' ' || bs[p] == '\t' || bs[p] == '\r' || bs[p] == '\n') {
+                p += 1
+            }
+            if p < bs.len() && bs[p] == '"' {
+                return parse_json_str_at(json, p)
+            }
+        }
+        search = pos + key.len()
+    }
+    .None
+}
+
+priv fn extract_json_string_field(json: str, field: str) -> Option<str> {
+    match extract_json_string_field_from(json, field, 0) {
+        .Some((val, _)) => .Some(move val)
+        .None => .None
+    }
+}
+
+priv fn find_release_asset_url(json: str, target_name: str) -> Option<str> {
+    let .Some(assets_pos) = find_substr_from(json, "\"assets\"", 0) else { return .None }
+    let cursor = assets_pos
+    while true {
+        let .Some((name, next_pos)) = extract_json_string_field_from(json, "name", cursor) else {
+            return .None
+        }
+        if name == target_name {
+            if extract_json_string_field_from(json, "browser_download_url", next_pos) is .Some((url, _)) {
+                return .Some(move url)
+            }
+        }
+        cursor = next_pos
+    }
+    .None
+}

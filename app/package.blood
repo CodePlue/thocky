@@ -1,0 +1,11 @@
+Package {
+    name: "thocky_app"
+    version: "0.3.0"
+    entry: "thocky_app.main"
+    deps: [
+        Dep { name: "thocky_core", source: .Path { path: "../core" }, allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+    ffi: .Some { value: Ffi {} }
+}

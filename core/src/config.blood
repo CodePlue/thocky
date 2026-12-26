@@ -1,0 +1,419 @@
+namespace thocky_core
+
+pub const APP_NAME: str = "Thocky"
+pub const APP_VERSION: str = "0.3.0"
+pub const APP_ID: str = "io.github.codeplue.Thocky"
+pub const GITHUB_REPO: str = "CodePlue/thocky"
+pub const GITHUB_URL: str = "https://github.com/CodePlue/thocky"
+
+/// Validated, immutable runtime configuration for Thocky GUI & `--daemon`.
+@derive(Eq)
+pub struct AppConfig {
+    pub state_path: Option<str>
+    pub log_path: Option<str>
+    pub cache_dir: Option<str>
+    pub gui_pid_path: str
+    pub ydotool_socket: Option<str>
+    pub udev_script_path: str
+    pub systemd_unit_path: Option<str>
+    pub check_updates: bool
+
+    // Timing & reliability parameters (milliseconds)
+    pub hid_timeout_ms: u64
+    pub matrix_poll_idle_ms: u64
+    pub matrix_poll_gesture_ms: u64
+    pub worker_idle_wait_ms: u64
+    pub daemon_idle_poll_ms: u64
+    pub hotplug_base_interval_ms: u64
+    pub hotplug_max_interval_ms: u64
+    pub state_reload_interval_ms: u64
+    pub disconnect_error_threshold: u8
+    pub max_log_bytes: u64
+}
+
+pub fn AppConfig.default() -> AppConfig {
+    AppConfig {
+        state_path: .None
+        log_path: .None
+        cache_dir: .None
+        gui_pid_path: if std.os.windows() { "thocky-gui.pid" } else { "/tmp/thocky-gui.pid" }
+        ydotool_socket: .None
+        udev_script_path: ""
+        systemd_unit_path: .None
+        check_updates: true
+        hid_timeout_ms: 1000
+        matrix_poll_idle_ms: 50
+        matrix_poll_gesture_ms: 12
+        worker_idle_wait_ms: 400
+        daemon_idle_poll_ms: 150
+        hotplug_base_interval_ms: 1500
+        hotplug_max_interval_ms: 6000
+        state_reload_interval_ms: 600
+        disconnect_error_threshold: 3u8
+        max_log_bytes: 256 * 1024
+    }
+}
+
+/// Deterministic in-memory configuration source for tests.
+pub struct MapConfigSource {
+    pub values: Map<str, str>
+}
+
+pub fn MapConfigSource.new() -> MapConfigSource {
+    MapConfigSource { values: Map.new() }
+}
+
+pub fn MapConfigSource.set(mut src: MapConfigSource, key: str, value: str) {
+    src.values.insert(key.clone(), value.clone())
+}
+
+pub fn MapConfigSource.get(src: MapConfigSource, key: str) -> Option<str> {
+    src.values.lookup(key)
+}
+
+/// Load configuration from a `MapConfigSource` deterministically using the host OS conventions.
+pub fn AppConfig.from_map(src: MapConfigSource) -> AppConfig fails { ConfigError } {
+    AppConfig.from_lookup(
+        { k => src.get(k) },
+        ""
+    )?
+}
+
+/// Load configuration from a `MapConfigSource` using explicit Windows or Unix path conventions.
+pub fn AppConfig.from_map_for_os(src: MapConfigSource, is_windows: bool) -> AppConfig fails { ConfigError } {
+    AppConfig.from_lookup_for_os(
+        { k => src.get(k) },
+        "",
+        is_windows,
+    )?
+}
+
+/// Load configuration from the live OS environment.
+pub fn AppConfig.from_env() -> AppConfig needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ConfigError } {
+    AppConfig.from_lookup(
+        { k => std.sys.Env.var(k) },
+        ""
+    )?
+}
+
+/// Load configuration from the live OS environment, falling back to defaults on malformed override.
+pub fn AppConfig.from_env_or_default() -> (AppConfig, Option<ConfigError>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    try {
+        (AppConfig.from_env()?, Option<ConfigError>.None)
+    } catch {
+        err => (AppConfig.default(), Option<ConfigError>.Some(move err))
+    }
+}
+
+pub fn AppConfig.from_lookup(
+    lookup: str -> Option<str>,
+    default_udev_script: str,
+) -> AppConfig fails { ConfigError } {
+    AppConfig.from_lookup_for_os(lookup, default_udev_script, std.os.windows())?
+}
+
+pub fn AppConfig.from_lookup_for_os(
+    lookup: str -> Option<str>,
+    default_udev_script: str,
+    is_windows: bool,
+) -> AppConfig fails { ConfigError } {
+    let flavor = if is_windows { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
+
+    let home = non_empty_opt(lookup("HOME"))
+    let xdg_config = non_empty_opt(lookup("XDG_CONFIG_HOME"))
+    let xdg_state = non_empty_opt(lookup("XDG_STATE_HOME"))
+    let xdg_cache = non_empty_opt(lookup("XDG_CACHE_HOME"))
+    let xdg_runtime = non_empty_opt(lookup("XDG_RUNTIME_DIR"))
+    let unix_tmp = non_empty_opt(lookup("TMPDIR"))
+    let unix_user = match non_empty_opt(lookup("USER")) {
+        .Some(u) => Option<str>.Some(move u)
+        .None => non_empty_opt(lookup("LOGNAME"))
+    }
+    let appdata = non_empty_opt(lookup("APPDATA"))
+    let local_appdata = non_empty_opt(lookup("LOCALAPPDATA"))
+    let userprofile = non_empty_opt(lookup("USERPROFILE"))
+    let win_temp = match non_empty_opt(lookup("TEMP")) {
+        .Some(t) => Option<str>.Some(move t)
+        .None => non_empty_opt(lookup("TMP"))
+    }
+
+    let state_path = match optional_path(lookup, "THOCKY_STATE_PATH")? {
+        .Some(p) => Option<str>.Some(move p)
+        .None => if is_windows {
+            match appdata {
+                .Some(d) => Option<str>.Some(std.path.join_in(flavor, d, "Thocky\\state.json"))
+                .None => match userprofile {
+                    .Some(u) => Option<str>.Some(std.path.join_in(flavor, u, "AppData\\Roaming\\Thocky\\state.json"))
+                    .None => Option<str>.None
+                }
+            }
+        } else {
+            match xdg_config {
+                .Some(d) => Option<str>.Some(std.path.join_in(flavor, d, "thocky/state.json"))
+                .None => match home {
+                    .Some(h) => Option<str>.Some(std.path.join_in(flavor, h, ".config/thocky/state.json"))
+                    .None => Option<str>.None
+                }
+            }
+        }
+    }
+
+    let log_path = match optional_path(lookup, "THOCKY_LOG_PATH")? {
+        .Some(p) => Option<str>.Some(move p)
+        .None => if is_windows {
+            match local_appdata {
+                .Some(d) => Option<str>.Some(std.path.join_in(flavor, d, "Thocky\\thocky.log"))
+                .None => match appdata {
+                    .Some(d) => Option<str>.Some(std.path.join_in(flavor, d, "Thocky\\thocky.log"))
+                    .None => match userprofile {
+                        .Some(u) => Option<str>.Some(std.path.join_in(flavor, u, "AppData\\Local\\Thocky\\thocky.log"))
+                        .None => Option<str>.None
+                    }
+                }
+            }
+        } else {
+            match xdg_state {
+                .Some(d) => Option<str>.Some(std.path.join_in(flavor, d, "thocky/thocky.log"))
+                .None => match home {
+                    .Some(h) => Option<str>.Some(std.path.join_in(flavor, h, ".local/state/thocky/thocky.log"))
+                    .None => Option<str>.None
+                }
+            }
+        }
+    }
+
+    let cache_dir = if is_windows {
+        match local_appdata {
+            .Some(d) => Option<str>.Some(std.path.join_in(flavor, d, "Thocky\\Cache"))
+            .None => match win_temp {
+                .Some(t) => Option<str>.Some(std.path.join_in(flavor, t, "ThockyCache"))
+                .None => Option<str>.None
+            }
+        }
+    } else {
+        match xdg_cache {
+            .Some(d) => Option<str>.Some(std.path.join_in(flavor, d, "thocky"))
+            .None => match home {
+                .Some(h) => Option<str>.Some(std.path.join_in(flavor, h, ".cache/thocky"))
+                .None => Option<str>.None
+            }
+        }
+    }
+
+    let gui_pid_path = if is_windows {
+        match local_appdata {
+            .Some(d) => std.path.join_in(flavor, d, "Thocky\\thocky-gui.pid")
+            .None => match win_temp {
+                .Some(t) => std.path.join_in(flavor, t, "thocky-gui.pid")
+                .None => "thocky-gui.pid"
+            }
+        }
+    } else {
+        match xdg_runtime {
+            .Some(rt) => std.path.join_in(flavor, rt, "thocky-gui.pid")
+            .None => {
+                let tmp_root = match unix_tmp {
+                    .Some(t) => t
+                    .None => "/tmp"
+                }
+                let fname = match unix_user {
+                    .Some(u) => "thocky-gui-${sanitize_ident(u)}.pid"
+                    .None => "thocky-gui.pid"
+                }
+                std.path.join_in(flavor, tmp_root, fname)
+            }
+        }
+    }
+
+    let systemd_unit_path = if is_windows {
+        Option<str>.None
+    } else {
+        match xdg_config {
+            .Some(d) => Option<str>.Some(std.path.join_in(flavor, d, "systemd/user/thocky-daemon.service"))
+            .None => match home {
+                .Some(h) => Option<str>.Some(std.path.join_in(flavor, h, ".config/systemd/user/thocky-daemon.service"))
+                .None => Option<str>.None
+            }
+        }
+    }
+
+    let ydotool_socket = match optional_path(lookup, "YDOTOOL_SOCKET")? {
+        .Some(p) => Option<str>.Some(move p)
+        .None => if is_windows {
+            Option<str>.None
+        } else {
+            match xdg_runtime {
+                .Some(rt) => Option<str>.Some(std.path.join_in(flavor, rt, ".ydotool_socket"))
+                .None => Option<str>.None
+            }
+        }
+    }
+
+    let udev_script_path = match optional_path(lookup, "THOCKY_UDEV_SCRIPT")? {
+        .Some(p) => p
+        .None => default_udev_script.clone()
+    }
+
+    let disable_updates = match non_empty_opt(lookup("THOCKY_NO_UPDATE_CHECK")) {
+        .Some(v) => v == "1" || std.text.lower(v) == "true"
+        .None => match non_empty_opt(lookup("CI")) {
+            .Some(v) => v == "1" || std.text.lower(v) == "true"
+            .None => false
+        }
+    }
+
+    let hid_timeout_ms = u64_in_range(lookup, "THOCKY_HID_TIMEOUT_MS", 1000, 100, 10_000)?
+    let matrix_poll_idle_ms = u64_in_range(lookup, "THOCKY_MATRIX_POLL_MS", 50, 5, 1_000)?
+    let matrix_poll_gesture_ms = u64_in_range(lookup, "THOCKY_GESTURE_POLL_MS", 12, 4, 100)?
+    let hotplug_base_ms = u64_in_range(lookup, "THOCKY_HOTPLUG_MS", 1500, 250, 30_000)?
+    let hotplug_max_ms = u64_in_range(lookup, "THOCKY_HOTPLUG_MAX_MS", 6000, hotplug_base_ms, 60_000)?
+    let disconnect_threshold = u64_in_range(lookup, "THOCKY_DISCONNECT_ERRORS", 3, 1, 20)?.to_u8()
+
+    AppConfig {
+        state_path: move state_path
+        log_path: move log_path
+        cache_dir: move cache_dir
+        gui_pid_path: move gui_pid_path
+        ydotool_socket: move ydotool_socket
+        udev_script_path: move udev_script_path
+        systemd_unit_path: move systemd_unit_path
+        check_updates: !disable_updates
+        hid_timeout_ms
+        matrix_poll_idle_ms
+        matrix_poll_gesture_ms
+        worker_idle_wait_ms: 400
+        daemon_idle_poll_ms: 150
+        hotplug_base_interval_ms: hotplug_base_ms
+        hotplug_max_interval_ms: hotplug_max_ms
+        state_reload_interval_ms: 600
+        disconnect_error_threshold: disconnect_threshold
+        max_log_bytes: 256 * 1024
+    }
+}
+
+priv fn sanitize_ident(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let bs = std.bytes.of_str(raw)
+    let i: u64 = 0
+    while i < bs.len() {
+        let b = bs[i]
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+        if ok {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    let cleaned = try { out.to_str()? } catch { std.Malformed { .. } => "user" }
+    if cleaned.is_empty() { "user" } else { cleaned }
+}
+
+priv fn non_empty_opt(raw: Option<str>) -> Option<str> {
+    match raw {
+        .Some(s) => {
+            let trimmed = s.trim()
+            if trimmed.is_empty() { .None } else { .Some(move trimmed) }
+        }
+        .None => .None
+    }
+}
+
+priv fn optional_path(lookup: str -> Option<str>, key: str) -> Option<str> fails { ConfigError } {
+    match lookup(key) {
+        .None => .None
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() {
+                fail ConfigError.EmptyValue { key: key.clone() }
+            }
+            .Some(move trimmed)
+        }
+    }
+}
+
+priv fn u64_in_range(
+    lookup: str -> Option<str>,
+    key: str,
+    default_val: u64,
+    min: u64,
+    max: u64,
+) -> u64 fails { ConfigError } {
+    match lookup(key) {
+        .None => default_val
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            let parsed = try {
+                std.num.parse_u64(trimmed)?
+            } catch {
+                std.Malformed { .. } => fail ConfigError.InvalidInteger { key: key.clone(), raw: raw.clone() }
+                std.Overflow { .. } => fail ConfigError.InvalidInteger { key: key.clone(), raw: raw.clone() }
+            }
+            if parsed < min || parsed > max {
+                fail ConfigError.OutOfRange { key: key.clone(), value: parsed, min, max }
+            }
+            parsed
+        }
+    }
+}
+
+/// Return the parent directory of `path` using OS-appropriate path flavor.
+/// `std.path.parent` uses POSIX `/` only, so Windows backslash paths require `parent_in`.
+pub fn native_path_parent(path: str) -> Option<str> {
+    let flavor = if std.os.windows() || path.contains("\\") {
+        std.path.PathFlavor.Windows
+    } else {
+        std.path.PathFlavor.Posix
+    }
+    let parent_opt = try {
+        Option<str>.Some(std.path.parent_in(flavor, path)?)
+    } catch {
+        NotFound {} => Option<str>.None
+    }
+    match move parent_opt {
+        .Some(dir) if !dir.is_empty() => .Some(move dir)
+        _ => .None
+    }
+}
+
+/// Resolve a writable user-facing output path for exported files (such as `thocky-legend.svg`).
+/// Prefers Desktop or Documents so application-launcher runs never try writing into a read-only CWD.
+pub fn default_user_output_path(filename: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.os.windows() {
+        if non_empty_opt(std.sys.Env.var("USERPROFILE")) is .Some(up) {
+            let desktop = std.path.join_in(std.path.PathFlavor.Windows, up, "Desktop")
+            let desktop_ok = try { std.sys.Fs.exists(desktop)? } catch { std.sys.IoError { .. } => false }
+            if desktop_ok {
+                return std.path.join_in(std.path.PathFlavor.Windows, desktop, filename)
+            }
+            let docs = std.path.join_in(std.path.PathFlavor.Windows, up, "Documents")
+            let docs_ok = try { std.sys.Fs.exists(docs)? } catch { std.sys.IoError { .. } => false }
+            if docs_ok {
+                return std.path.join_in(std.path.PathFlavor.Windows, docs, filename)
+            }
+        }
+    } else {
+        if non_empty_opt(std.sys.Env.var("XDG_DESKTOP_DIR")) is .Some(xd) {
+            let ok = try { std.sys.Fs.exists(xd)? } catch { std.sys.IoError { .. } => false }
+            if ok {
+                return std.path.join(xd, filename)
+            }
+        }
+        if non_empty_opt(std.sys.Env.var("HOME")) is .Some(home) {
+            let desktop = std.path.join(home, "Desktop")
+            let desktop_ok = try { std.sys.Fs.exists(desktop)? } catch { std.sys.IoError { .. } => false }
+            if desktop_ok {
+                return std.path.join(desktop, filename)
+            }
+            let docs = std.path.join(home, "Documents")
+            let docs_ok = try { std.sys.Fs.exists(docs)? } catch { std.sys.IoError { .. } => false }
+            if docs_ok {
+                return std.path.join(docs, filename)
+            }
+            return std.path.join(home, filename)
+        }
+    }
+    filename.clone()
+}

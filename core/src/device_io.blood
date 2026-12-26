@@ -1,0 +1,551 @@
+namespace thocky_core
+
+/// Cross-platform native hardware & OS service implemented in `core/native/`:
+/// - Linux: `/dev/hidraw*`, `/dev/uinput`, `/dev/input/by-id/*`, `/proc/<pid>/cmdline`
+/// - Windows: Win32 HID/SetupAPI, Win32 `SendInput`, Registry `HKCU\...\Run`, `OpenProcess`
+/// - macOS/other: safe stubs
+pub extern service PlatformNative {
+    fn last_error() -> i32 = "thocky_last_error"
+    fn hid_enumerate(mut out_buf: [u8]) -> i64 = "thocky_hid_enumerate"
+    fn hid_open(path: [u8]) -> i64 = "thocky_hid_open"
+    fn hid_close(handle: i64) = "thocky_hid_close"
+    fn hid_transact(handle: i64, req: [u8], mut resp: [u8], timeout_ms: u32) -> i32 = "thocky_hid_transact"
+    fn vinput_is_ready() -> i32 = "thocky_vinput_is_ready"
+    fn vinput_open() -> i64 = "thocky_vinput_open"
+    fn vinput_close(handle: i64) = "thocky_vinput_close"
+    fn vinput_key(handle: i64, evdev_code: u16, pressed: i32) -> i32 = "thocky_vinput_key"
+    fn vinput_mouse_move(handle: i64, dx: i32, dy: i32, wheel: i32) -> i32 = "thocky_vinput_mouse_move"
+    fn vinput_type_text(handle: i64, utf8: [u8]) -> i32 = "thocky_vinput_type_text"
+    fn check_access(path: [u8], write_mode: i32) -> i32 = "thocky_check_access"
+    fn is_gui_pid_alive(pid: u32) -> i32 = "thocky_is_gui_pid_alive"
+    fn autostart_get() -> i32 = "thocky_autostart_get"
+    fn autostart_set(enabled: i32, exe_utf8: [u8]) -> i32 = "thocky_autostart_set"
+    fn desktop_integrate(exe_utf8: [u8]) -> i32 = "thocky_desktop_integrate"
+    fn detach_console_if_owned() = "thocky_detach_console_if_owned"
+    fn daemon_acquire_lock() -> i32 = "thocky_daemon_acquire_lock"
+    fn daemon_release_lock() = "thocky_daemon_release_lock"
+    fn daemon_should_stop() -> i32 = "thocky_daemon_should_stop"
+    fn daemon_is_running() -> i32 = "thocky_daemon_is_running"
+    fn daemon_start(exe_utf8: [u8]) -> i32 = "thocky_daemon_start"
+    fn daemon_stop() -> i32 = "thocky_daemon_stop"
+    fn register_uninstall(exe_utf8: [u8], ver_utf8: [u8]) -> i32 = "thocky_register_uninstall"
+    fn unregister_uninstall() -> i32 = "thocky_unregister_uninstall"
+    fn cleanup_old_binary() = "thocky_cleanup_old_binary"
+    fn http_get(url: [u8], mut out_buf: [u8]) -> i64 = "thocky_http_get"
+    fn http_download_file(url: [u8], dest: [u8]) -> i32 = "thocky_http_download_file"
+    fn file_sha256(path: [u8], mut out_hex: [u8]) -> i32 = "thocky_file_sha256"
+    fn apply_self_update(staged_path: [u8], relaunch_gui: i32) -> i32 = "thocky_apply_self_update"
+    fn evdev_enumerate(mut out_buf: [u8]) -> i64 = "thocky_evdev_enumerate"
+    fn evdev_open(path: [u8]) -> i64 = "thocky_evdev_open"
+    fn evdev_close(handle: i64) = "thocky_evdev_close"
+    fn evdev_poll_read(handle: i64, mut out_frames: [u8]) -> i32 = "thocky_evdev_poll_read"
+}
+
+pub const BTN_LEFT: u16 = 272u16
+pub const BTN_RIGHT: u16 = 273u16
+pub const BTN_MIDDLE: u16 = 274u16
+pub const BTN_SIDE: u16 = 275u16
+pub const BTN_EXTRA: u16 = 276u16
+
+pub struct EvdevDeviceInfo {
+    pub by_id_path: str
+    pub path: str
+    pub name: str
+    pub readable: bool
+}
+
+pub struct EvdevKeyEvent {
+    pub pressed: bool
+    pub key_name: str
+    pub qmk_code: u16
+}
+
+pub fn check_access(path: str, write: bool) -> bool needs { PlatformNative } {
+    PlatformNative.check_access(std.bytes.of_str(path), if write { 1 } else { 0 }) != 0
+}
+
+/// Returns true if the built-in native virtual input backend is ready
+/// (`/dev/uinput` on Linux; Win32 `SendInput` on Windows).
+pub fn is_uinput_accessible() -> bool needs { PlatformNative } {
+    PlatformNative.vinput_is_ready() != 0
+}
+
+/// Encode a Linux 64-bit `struct input_event` (24 bytes: 16-byte zeroed timeval + u16 type + u16 code + i32 value).
+pub fn encode_input_event(ev_type: u16, code: u16, value: i32) -> [u8; 24] {
+    let frame: [u8; 24] = [0u8; 24]
+    frame[16] = (ev_type & 0xFFu16).to_u8()
+    frame[17] = ((ev_type >> 8) & 0xFFu16).to_u8()
+    frame[18] = (code & 0xFFu16).to_u8()
+    frame[19] = ((code >> 8) & 0xFFu16).to_u8()
+    let uv = value.to_u32()
+    frame[20] = (uv & 0xFFu32).to_u8()
+    frame[21] = ((uv >> 8) & 0xFFu32).to_u8()
+    frame[22] = ((uv >> 16) & 0xFFu32).to_u8()
+    frame[23] = ((uv >> 24) & 0xFFu32).to_u8()
+    frame
+}
+
+/// Safely decode Linux 64-bit `struct input_event` tail `(u16 type, u16 code, i32 value)`.
+pub fn decode_input_event(frame: [u8]) -> Option<(u16, u16, i32)> {
+    let time_bytes: u64 = 16
+    if frame.len() < time_bytes + 8 {
+        return .None
+    }
+    let ev_type = frame[time_bytes].to_u16() | (frame[time_bytes + 1].to_u16() << 8)
+    let code = frame[time_bytes + 2].to_u16() | (frame[time_bytes + 3].to_u16() << 8)
+    let uval: u32 = frame[time_bytes + 4].to_u32()
+        | (frame[time_bytes + 5].to_u32() << 8)
+        | (frame[time_bytes + 6].to_u32() << 16)
+        | (frame[time_bytes + 7].to_u32() << 24)
+    let value: i32 = uval.to_i32()
+    .Some((ev_type, code, value))
+}
+
+/// Decode a raw Linux `input_event` frame into an `EvdevKeyEvent` if it is a key or wheel event.
+pub fn decode_evdev_key_event(frame: [u8]) -> Option<EvdevKeyEvent> {
+    let .Some((ev_type, code, value)) = decode_input_event(frame) else { return .None }
+    if ev_type == 0x01u16 && (value == 0 || value == 1) {
+        let (key_name, qmk_code) = match lookup_linux_evdev_key(code) {
+            .Some(pair) => pair
+            .None => ("KEY_$code", 0u16)
+        }
+        return .Some(EvdevKeyEvent {
+            pressed: value == 1
+            key_name: move key_name
+            qmk_code
+        })
+    }
+    if ev_type == 0x02u16 && code == 8u16 && value != 0 {
+        return .Some(EvdevKeyEvent {
+            pressed: true
+            key_name: if value > 0 { "SCROLL_UP" } else { "SCROLL_DOWN" }
+            qmk_code: if value > 0 { 0x00D9u16 } else { 0x00DAu16 }
+        })
+    }
+    .None
+}
+
+// ── Built-in Native Virtual Keyboard + Mouse (Linux /dev/uinput & Win32 SendInput) ─
+
+/// Native in-process virtual keyboard and mouse.
+/// Backed by `/dev/uinput` on Linux and Win32 `SendInput` on Windows (zero external daemons).
+pub struct UinputDevice {
+    priv handle: i64
+}
+
+pub fn UinputDevice.open() -> UinputDevice needs { PlatformNative } fails { DeviceIoError } {
+    if !std.os.linux() && !std.os.windows() {
+        fail DeviceIoError.UnsupportedPlatform { operation: "VirtualInput.open" }
+    }
+    let handle = PlatformNative.vinput_open()
+    if handle <= 0 {
+        let code = PlatformNative.last_error()
+        let path = if std.os.windows() { "Win32 SendInput" } else { "/dev/uinput" }
+        fail DeviceIoError.Io {
+            operation: "VirtualInput.open"
+            path
+            errno_code: code
+            message: errno_message(code)
+        }
+    }
+    UinputDevice { handle }
+}
+
+pub fn UinputDevice.key_down(dev: UinputDevice, code: u16) needs { PlatformNative } fails { DeviceIoError } {
+    if PlatformNative.vinput_key(dev.handle, code, 1) != 0 {
+        let err_code = PlatformNative.last_error()
+        let path = if std.os.windows() { "Win32 SendInput" } else { "/dev/uinput" }
+        fail DeviceIoError.Io {
+            operation: "VirtualInput.key_down"
+            path
+            errno_code: err_code
+            message: errno_message(err_code)
+        }
+    }
+}
+
+pub fn UinputDevice.key_up(dev: UinputDevice, code: u16) needs { PlatformNative } fails { DeviceIoError } {
+    if PlatformNative.vinput_key(dev.handle, code, 0) != 0 {
+        let err_code = PlatformNative.last_error()
+        let path = if std.os.windows() { "Win32 SendInput" } else { "/dev/uinput" }
+        fail DeviceIoError.Io {
+            operation: "VirtualInput.key_up"
+            path
+            errno_code: err_code
+            message: errno_message(err_code)
+        }
+    }
+}
+
+pub fn UinputDevice.key_tap(dev: UinputDevice, code: u16) needs { PlatformNative, std.sys.Clock } fails { DeviceIoError } {
+    dev.key_down(code)?
+    std.sys.Clock.sleep(std.time.millis(4))
+    dev.key_up(code)?
+}
+
+pub fn UinputDevice.mouse_click(dev: UinputDevice, btn_code: u16) needs { PlatformNative, std.sys.Clock } fails { DeviceIoError } {
+    dev.key_down(btn_code)?
+    std.sys.Clock.sleep(std.time.millis(8))
+    dev.key_up(btn_code)?
+}
+
+pub fn UinputDevice.mouse_move(
+    dev: UinputDevice,
+    dx: i32,
+    dy: i32,
+    wheel: i32,
+) needs { PlatformNative } fails { DeviceIoError } {
+    if PlatformNative.vinput_mouse_move(dev.handle, dx, dy, wheel) != 0 {
+        let err_code = PlatformNative.last_error()
+        let path = if std.os.windows() { "Win32 SendInput" } else { "/dev/uinput" }
+        fail DeviceIoError.Io {
+            operation: "VirtualInput.mouse_move"
+            path
+            errno_code: err_code
+            message: errno_message(err_code)
+        }
+    }
+}
+
+/// Type UTF-8 text natively. Returns `true` if typed directly, `false` if caller should fall back
+/// (e.g. non-ASCII characters on Linux `/dev/uinput`). On Windows, full Unicode is typed directly.
+pub fn UinputDevice.type_text(
+    dev: UinputDevice,
+    text: str,
+) -> bool needs { PlatformNative } fails { DeviceIoError } {
+    if text.is_empty() {
+        return true
+    }
+    let rc = PlatformNative.vinput_type_text(dev.handle, std.bytes.of_str(text))
+    if rc == 0 {
+        return true
+    }
+    if rc == 1 {
+        return false
+    }
+    let err_code = PlatformNative.last_error()
+    let path = if std.os.windows() { "Win32 SendInput" } else { "/dev/uinput" }
+    fail DeviceIoError.Io {
+        operation: "VirtualInput.type_text"
+        path
+        errno_code: err_code
+        message: errno_message(err_code)
+    }
+}
+
+/// Map a US-QWERTY ASCII byte to `(needs_shift, linux_evdev_code)`.
+pub fn ascii_to_evdev(b: u8) -> Option<(bool, u16)> {
+    match b {
+        'a' => .Some((false, 30u16))
+        'b' => .Some((false, 48u16))
+        'c' => .Some((false, 46u16))
+        'd' => .Some((false, 32u16))
+        'e' => .Some((false, 18u16))
+        'f' => .Some((false, 33u16))
+        'g' => .Some((false, 34u16))
+        'h' => .Some((false, 35u16))
+        'i' => .Some((false, 23u16))
+        'j' => .Some((false, 36u16))
+        'k' => .Some((false, 37u16))
+        'l' => .Some((false, 38u16))
+        'm' => .Some((false, 50u16))
+        'n' => .Some((false, 49u16))
+        'o' => .Some((false, 24u16))
+        'p' => .Some((false, 25u16))
+        'q' => .Some((false, 16u16))
+        'r' => .Some((false, 19u16))
+        's' => .Some((false, 31u16))
+        't' => .Some((false, 20u16))
+        'u' => .Some((false, 22u16))
+        'v' => .Some((false, 47u16))
+        'w' => .Some((false, 17u16))
+        'x' => .Some((false, 45u16))
+        'y' => .Some((false, 21u16))
+        'z' => .Some((false, 44u16))
+        'A' => .Some((true, 30u16))
+        'B' => .Some((true, 48u16))
+        'C' => .Some((true, 46u16))
+        'D' => .Some((true, 32u16))
+        'E' => .Some((true, 18u16))
+        'F' => .Some((true, 33u16))
+        'G' => .Some((true, 34u16))
+        'H' => .Some((true, 35u16))
+        'I' => .Some((true, 23u16))
+        'J' => .Some((true, 36u16))
+        'K' => .Some((true, 37u16))
+        'L' => .Some((true, 38u16))
+        'M' => .Some((true, 50u16))
+        'N' => .Some((true, 49u16))
+        'O' => .Some((true, 24u16))
+        'P' => .Some((true, 25u16))
+        'Q' => .Some((true, 16u16))
+        'R' => .Some((true, 19u16))
+        'S' => .Some((true, 31u16))
+        'T' => .Some((true, 20u16))
+        'U' => .Some((true, 22u16))
+        'V' => .Some((true, 47u16))
+        'W' => .Some((true, 17u16))
+        'X' => .Some((true, 45u16))
+        'Y' => .Some((true, 21u16))
+        'Z' => .Some((true, 44u16))
+        '1' => .Some((false, 2u16))
+        '2' => .Some((false, 3u16))
+        '3' => .Some((false, 4u16))
+        '4' => .Some((false, 5u16))
+        '5' => .Some((false, 6u16))
+        '6' => .Some((false, 7u16))
+        '7' => .Some((false, 8u16))
+        '8' => .Some((false, 9u16))
+        '9' => .Some((false, 10u16))
+        '0' => .Some((false, 11u16))
+        '!' => .Some((true, 2u16))
+        '@' => .Some((true, 3u16))
+        '#' => .Some((true, 4u16))
+        '$' => .Some((true, 5u16))
+        '%' => .Some((true, 6u16))
+        '^' => .Some((true, 7u16))
+        '&' => .Some((true, 8u16))
+        '*' => .Some((true, 9u16))
+        '(' => .Some((true, 10u16))
+        ')' => .Some((true, 11u16))
+        ' ' => .Some((false, 57u16))
+        '\n' => .Some((false, 28u16))
+        '\t' => .Some((false, 15u16))
+        '-' => .Some((false, 12u16))
+        '_' => .Some((true, 12u16))
+        '=' => .Some((false, 13u16))
+        '+' => .Some((true, 13u16))
+        '[' => .Some((false, 26u16))
+        '{' => .Some((true, 26u16))
+        ']' => .Some((false, 27u16))
+        '}' => .Some((true, 27u16))
+        '\\' => .Some((false, 43u16))
+        '|' => .Some((true, 43u16))
+        ';' => .Some((false, 39u16))
+        ':' => .Some((true, 39u16))
+        '\'' => .Some((false, 40u16))
+        '"' => .Some((true, 40u16))
+        '`' => .Some((false, 41u16))
+        '~' => .Some((true, 41u16))
+        ',' => .Some((false, 51u16))
+        '<' => .Some((true, 51u16))
+        '.' => .Some((false, 52u16))
+        '>' => .Some((true, 52u16))
+        '/' => .Some((false, 53u16))
+        '?' => .Some((true, 53u16))
+        _ => .None
+    }
+}
+
+pub fn UinputDevice.close(move dev: UinputDevice) needs { PlatformNative } {
+    PlatformNative.vinput_close(dev.handle)
+}
+
+// ── Live Non-Blocking Linux evdev Fallback Monitor ──────────────────────
+
+/// Parse tab-separated offline input device records produced by `PlatformNative.evdev_enumerate`:
+/// `<by_id_path>\t<path>\t<readable:0|1>\t<name>`
+pub fn parse_evdev_enumeration(raw: str) -> Vec<EvdevDeviceInfo> {
+    let found: Vec<EvdevDeviceInfo> = []
+    let seen: Vec<str> = []
+    for line in raw.lines() {
+        if line.trim().is_empty() {
+            continue
+        }
+        let parts = line.split("\t")
+        if parts.len() < 4 {
+            continue
+        }
+        let path = parts[1].clone()
+        if seen.contains(path) {
+            continue
+        }
+        seen.push(path.clone())
+        found.push(EvdevDeviceInfo {
+            by_id_path: parts[0].clone()
+            path: move path
+            name: parts[3].clone()
+            readable: parts[2] == "1"
+        })
+    }
+    found
+}
+
+/// Find RP2040 / Adafruit / Seeed USB HID input devices for offline live press highlighting.
+/// Uses Win32 Raw Input enumeration on Windows and `/dev/input/by-id/*-event-*` on Linux.
+pub fn discover_macropad_evdev_paths() -> Vec<EvdevDeviceInfo> needs { std.sys.Fs, PlatformNative } {
+    let buf: Vec<u8> = Vec.with_capacity(16_384)
+    let bi: u64 = 0
+    while bi < 16_384 {
+        buf.push(0u8)
+        bi += 1
+    }
+    let native_n = PlatformNative.evdev_enumerate(mut buf)
+    if native_n >= 0 {
+        if native_n == 0 {
+            return []
+        }
+        let len = native_n.to_u64()
+        let clamped = if len > buf.len() { buf.len() } else { len }
+        let raw = try {
+            std.text.from_utf8_slice(buf.view_of()[0..clamped])?
+        } catch {
+            std.Malformed { .. } => return []
+        }
+        return parse_evdev_enumeration(raw)
+    }
+    if !std.os.linux() {
+        return []
+    }
+    let entries = try { std.sys.Fs.list("/dev/input/by-id")? } catch { std.sys.IoError { .. } => return [] }
+    entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+
+    let seen: Vec<str> = []
+    let found: Vec<EvdevDeviceInfo> = []
+    for entry in move entries {
+        let name = entry.name
+        let lower = std.text.lower(name)
+        if !lower.contains("-event-") {
+            continue
+        }
+        let matches = lower.contains("macropad")
+            || lower.contains("adafruit")
+            || lower.contains("seeed")
+            || lower.contains("xiao")
+            || lower.contains("rp2040")
+        if !matches {
+            continue
+        }
+        let by_id_path = "/dev/input/by-id/$name"
+        let real = try { std.sys.Fs.resolve(by_id_path)? } catch { std.sys.IoError { .. } => by_id_path.clone() }
+        if seen.contains(real) {
+            continue
+        }
+        seen.push(real.clone())
+        let readable = check_access(real, false)
+        found.push(EvdevDeviceInfo {
+            by_id_path: move by_id_path
+            path: move real
+            name: move name
+            readable
+        })
+    }
+    found
+}
+
+priv struct OpenEvdev {
+    pub path: str
+    pub handle: i64
+}
+
+/// Non-blocking offline USB HID monitor for RP2040 / Adafruit / Seeed keyboards & encoders
+/// (Linux `/dev/input/by-id/*` evdev; Windows Win32 Raw Input `RIDEV_INPUTSINK`).
+/// Used when VIA Raw HID is not connected to highlight pressed keys and detect switches.
+pub struct EvdevPoller {
+    priv open_fds: Vec<OpenEvdev>
+    priv rescan_gate: PollGate
+    pub enabled: bool
+}
+
+pub fn EvdevPoller.live() -> EvdevPoller {
+    EvdevPoller {
+        open_fds: []
+        rescan_gate: PollGate.new(BackoffSchedule.spaced(2000))
+        enabled: std.os.linux() || std.os.windows()
+    }
+}
+
+pub fn EvdevPoller.disabled() -> EvdevPoller {
+    EvdevPoller {
+        open_fds: []
+        rescan_gate: PollGate.new(BackoffSchedule.spaced(2000))
+        enabled: false
+    }
+}
+
+pub fn EvdevPoller.has_open_fds(p: EvdevPoller) -> bool {
+    !p.open_fds.is_empty()
+}
+
+pub fn EvdevPoller.close_all(mut p: EvdevPoller) needs { PlatformNative } {
+    let fds = std.mem.take(mut p.open_fds)
+    for item in move fds {
+        PlatformNative.evdev_close(item.handle)
+    }
+    p.rescan_gate.reset_immediate()
+}
+
+/// Rescan `/dev/input/by-id` every 2s on Linux and drain any pending non-blocking `input_event` frames.
+pub fn EvdevPoller.poll_events(
+    mut p: EvdevPoller,
+    now_ms_val: u64,
+) -> Vec<EvdevKeyEvent> needs { std.sys.Fs, PlatformNative } {
+    if !p.enabled {
+        return []
+    }
+    if p.rescan_gate.is_due(now_ms_val) {
+        p.rescan_gate.mark_attempt(now_ms_val)
+        let discovered = discover_macropad_evdev_paths()
+        let wanted: Vec<str> = []
+        for dev in move discovered {
+            if dev.readable {
+                wanted.push(move dev.path)
+            }
+        }
+        let prev = std.mem.take(mut p.open_fds)
+        let kept: Vec<OpenEvdev> = []
+        for item in move prev {
+            if wanted.contains(item.path) {
+                kept.push(move item)
+            } else {
+                PlatformNative.evdev_close(item.handle)
+            }
+        }
+        for path in move wanted {
+            let already = for k in kept {
+                if k.path == path {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !already {
+                let h = PlatformNative.evdev_open(std.bytes.of_str(path))
+                if h > 0 {
+                    kept.push(OpenEvdev { path: move path, handle: h })
+                }
+            }
+        }
+        p.open_fds = move kept
+    }
+
+    let events: Vec<EvdevKeyEvent> = []
+    let cur = std.mem.take(mut p.open_fds)
+    let alive: Vec<OpenEvdev> = []
+    let batch_buf: [u8; 768] = [0u8; 768] // up to 32 * 24-byte frames per poll
+
+    for item in move cur {
+        let got = PlatformNative.evdev_poll_read(item.handle, mut batch_buf)
+        if got < 0 {
+            PlatformNative.evdev_close(item.handle)
+            continue
+        }
+        let total = got.to_u64()
+        let off: u64 = 0
+        while off + 24 <= total {
+            let frame: [u8; 24] = [0u8; 24]
+            let j: u64 = 0
+            while j < 24 {
+                frame[j] = batch_buf[off + j]
+                j += 1
+            }
+            if decode_evdev_key_event(frame) is .Some(ev) {
+                events.push(move ev)
+            }
+            off += 24
+        }
+        alive.push(move item)
+    }
+    p.open_fds = move alive
+    events
+}

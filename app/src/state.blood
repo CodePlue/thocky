@@ -1,0 +1,2718 @@
+namespace thocky_app
+
+@derive(Copy, Eq)
+pub enum ActionMode {
+    Key
+    Macro
+}
+
+@derive(Copy, Eq)
+pub enum DockTab {
+    Shortcuts
+    Keyboard
+    Media
+    PadMacros
+}
+
+pub fn DockTab.all() -> [DockTab; 4] {
+    [DockTab.Shortcuts, DockTab.Keyboard, DockTab.Media, DockTab.PadMacros]
+}
+
+pub fn DockTab.label(t: DockTab) -> str {
+    match t {
+        .Shortcuts => "Shortcuts"
+        .Keyboard => "Keyboard"
+        .Media => "Media"
+        .PadMacros => "Pad & Macros"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ShortcutGroup {
+    Edit
+    Browser
+    System
+}
+
+pub fn ShortcutGroup.all() -> [ShortcutGroup; 3] {
+    [ShortcutGroup.Edit, ShortcutGroup.Browser, ShortcutGroup.System]
+}
+
+pub fn ShortcutGroup.label(g: ShortcutGroup) -> str {
+    match g {
+        .Edit => "Edit"
+        .Browser => "Browser"
+        .System => "System"
+    }
+}
+
+@derive(Eq)
+pub enum SaveStatus {
+    Idle
+    Saving
+    Saved
+    Failed { pub message: str }
+}
+
+@derive(Copy, Eq)
+pub enum PopupId {
+    LayerSelect
+    LayoutSelect
+    MacroKeySelect
+}
+
+@derive(Copy, Eq)
+pub enum ToastKind {
+    Info
+    Success
+    Warning
+    Error
+}
+
+pub fn toast_kind_from_notice(level: thocky_core.NoticeLevel) -> ToastKind {
+    match level {
+        .Info => .Info
+        .Success => .Success
+        .Warning => .Warning
+        .Error => .Error
+    }
+}
+
+pub struct ToastItem {
+    pub id: u64
+    pub message: str
+    pub kind: ToastKind
+    pub show_undo: bool = false
+}
+
+/// One reversible binding change for the multi-step Undo / Redo history stack.
+pub struct BindingEdit {
+    pub layer_idx: u64
+    pub target: thocky_core.SelectedTarget
+    pub before: thocky_core.KeyEntry
+    pub after: thocky_core.KeyEntry
+}
+
+/// All UI messages routed through `pkg/ui`.
+pub enum Msg {
+    Noop
+    Tick
+    WindowResized { pub w: f32, pub h: f32 }
+    TogglePopup { pub id: PopupId }
+    ClosePopup
+    SelectLayer { pub idx: u64 }
+    AddLayer
+    DuplicateLayer
+    MoveLayer { pub delta: i64 }
+    ToggleRenameLayer
+    SetLayerName { pub text: str }
+    SetLayout { pub idx: u64 }
+    ToggleSingleMode
+    StartButtonDetect
+    SelectTarget { pub target: thocky_core.SelectedTarget }
+    CopySelectedKey
+    PasteSelectedKey
+    ToggleSwapKey
+    SelectGesture { pub kind: thocky_core.GestureKind }
+    ExpandGestures
+    ToggleRecordKey
+    ToggleRecordMacro
+    TestActiveAction
+    SetActionMode { pub mode: ActionMode }
+    ToggleRenameKey
+    SetLabelText { pub text: str }
+    ClearActiveGesture
+    ClearEntireKey
+    UndoBinding
+    RedoBinding
+    AdjustTermMs { pub delta: i32 }
+    MatchLastPress
+    OpenPacks
+    ClosePacks
+    ApplyStarterPack { pub pack_id: str }
+    AddLayerReturn { pub layer_idx: u64 }
+    DismissLayerTrap
+    SaveLegendSvg
+    ToggleAutostart
+    OpenAppGestureChange
+    ChooseAppMode { pub mode: thocky_core.AppGestureMode }
+    CancelPendingBinding
+    ToggleMacroSlots
+    SelectMacroSlot { pub slot: u64 }
+    SetMacroSlotName { pub text: str }
+    BindMacroSlot { pub slot: u64 }
+    WriteViaMacros
+    MoveMacroStep { pub idx: u64, pub delta: i64 }
+    RemoveMacroStep { pub idx: u64 }
+    SelectMacroKey { pub idx: u64 }
+    AddMacroTap
+    AddMacroDown
+    AddMacroUp
+    SetMacroText { pub text: str }
+    AddMacroText
+    SetMacroDelay { pub text: str }
+    AddMacroDelay
+    AddMacroPresetEnter
+    AddMacroPresetDelay50
+    SelectDockTab { pub tab: DockTab }
+    OpenDock
+    CloseDock
+    ToggleDockAutoHide
+    ToggleKeyboardExtra
+    SelectShortcutGroup { pub group: ShortcutGroup }
+    SetPickerSearch { pub text: str }
+    PickKeyCode { pub code: u16 }
+    OpenSettings
+    CloseSettings
+    ToggleAdvancedLabels
+    SetProfilePath { pub text: str }
+    ExportProfile
+    ImportProfile
+    InstallSystemdDaemon
+    CopyDebugReport
+    CheckForUpdates
+    InstallUpdate
+    OpenDevices
+    CloseDevices
+    RescanDevices
+    DisconnectDevice
+    PrimarySyncAction
+    ConnectVia { pub path: str, pub name: str, pub vid: u16, pub pid: u16 }
+    CopyUdevCmd
+    UnlockUdevPkexec
+    RetryUdev
+    DismissToast { pub id: u64 }
+    ClearRxFlash { pub seq: u64 }
+    CapturedKey { pub key: ui.KeyIn, pub mods: ui.Mods }
+}
+
+pub struct AppState {
+    pub workspace: thocky_core.WorkspaceState
+    pub connection: thocky_core.ConnectionMode
+    pub last_scan: thocky_core.HardwareScan
+    pub system_health: thocky_core.SystemHealth
+    pub devices_modal_open: bool
+    pub packs_modal_open: bool
+    pub open_popup: Option<PopupId>
+
+    // Window dimensions for responsive compact/desktop layout
+    pub window_w: f32
+    pub window_h: f32
+
+    // Active editing context
+    pub active_gesture: thocky_core.GestureKind
+    pub action_mode: ActionMode
+    pub active_macro_slot: u64
+    pub dock_tab: DockTab
+    pub dock_open: bool
+    pub keyboard_extra: bool
+    pub shortcut_group: ShortcutGroup
+    pub show_extra_gestures: bool
+    pub show_macro_slots: bool
+    pub renaming_key: bool
+    pub renaming_layer: bool
+    pub settings_open: bool
+    pub save_status: SaveStatus
+    pub in_flight_rollback: Option<(u64, thocky_core.SelectedTarget, thocky_core.KeyEntry)>
+    pub pending_binding: Option<thocky_core.KeyEntry>
+    pub macro_bank_read: bool
+
+    // Multi-step Undo/Redo + Copy/Paste/Swap
+    pub undo_stack: Vec<BindingEdit>
+    pub redo_stack: Vec<BindingEdit>
+    pub copied_key: Option<thocky_core.KeyEntry>
+    pub swap_source: Option<(u64, thocky_core.SelectedTarget)>
+    pub layer_trap: Option<u64>
+    pub health_gate: thocky_core.PollGate
+
+    pub recording_key: bool
+    pub recording_macro: bool
+    pub macro_key_idx: u64
+
+    // Live hardware press highlight, auto-detect, and tap-speed timing feedback
+    pub pressed_keys: Set<u64>
+    pub encoder_pressed: bool
+    pub awaiting_button_detect: bool
+    pub press_started_ms: Option<u64>
+    pub press_elapsed_ms: u64
+    pub last_hold_ms: Option<u64>
+    pub reconnecting: bool
+    pub rx_flash_text: Option<str>
+    pub rx_flash_seq: u64
+    pub toasts: Vec<ToastItem>
+    pub next_toast_id: u64
+
+    // Text input values
+    pub label_text: str
+    pub layer_name_text: str
+    pub macro_slot_name: str
+    pub picker_search: str
+    pub macro_text: str
+    pub macro_delay: str
+    pub profile_path_text: str
+
+    // Clipboard side-effect request consumed by main loop
+    pub pending_clipboard: Option<str>
+
+    // One-click GitHub Releases auto-updater state
+    pub available_update: Option<thocky_core.ReleaseInfo>
+    pub update_status_text: str
+    pub update_in_progress: bool
+    pub startup_update_checked: bool
+    pub startup_tick_count: u64
+    pub should_exit_for_update: bool
+
+    // Hardware runtime & persistence
+    pub hw: Option<thocky_core.HardwareController>
+    pub pending_hw_cmds: Vec<thocky_core.HwCommand>
+    pub store: Option<thocky_core.FileWorkspaceStore>
+    pub config: thocky_core.AppConfig
+    pub logger: thocky_core.DiagnosticLogger
+    pub udev_script_path: str
+}
+
+pub fn AppState.default() -> AppState {
+    let cfg = thocky_core.AppConfig.default()
+    let udev = cfg.udev_script_path.clone()
+    AppState.from_workspace(
+        thocky_core.WorkspaceState.default(),
+        .None,
+        .None,
+        move cfg,
+        thocky_core.DiagnosticLogger.noop(),
+        udev,
+    )
+}
+
+pub fn AppState.from_workspace(
+    move workspace: thocky_core.WorkspaceState,
+    move hw: Option<thocky_core.HardwareController>,
+    move store: Option<thocky_core.FileWorkspaceStore>,
+    move config: thocky_core.AppConfig,
+    move logger: thocky_core.DiagnosticLogger,
+    udev_script_path: str,
+) -> AppState {
+    let dock_open = !workspace.dock_auto_hide
+    let initial_label = workspace.selected_entry_cloned().label
+    let initial_layer_name = if !workspace.layers.is_empty() {
+        workspace.layers[workspace.clamped_layer_idx()].name.clone()
+    } else {
+        "Layer 0"
+    }
+    let initial_macro_name = if !workspace.via_macros.is_empty() {
+        workspace.via_macros[0].name.clone()
+    } else {
+        ""
+    }
+    AppState {
+        workspace: move workspace
+        connection: .Offline
+        last_scan: thocky_core.HardwareScan.empty()
+        system_health: thocky_core.SystemHealth.unknown()
+        devices_modal_open: false
+        packs_modal_open: false
+        open_popup: .None
+        window_w: 1180.0
+        window_h: 820.0
+        active_gesture: .Tap
+        action_mode: .Key
+        active_macro_slot: 0
+        dock_tab: .Shortcuts
+        dock_open
+        keyboard_extra: false
+        shortcut_group: .Edit
+        show_extra_gestures: false
+        show_macro_slots: false
+        renaming_key: false
+        renaming_layer: false
+        settings_open: false
+        save_status: .Idle
+        in_flight_rollback: .None
+        pending_binding: .None
+        macro_bank_read: false
+        undo_stack: []
+        redo_stack: []
+        copied_key: .None
+        swap_source: .None
+        layer_trap: .None
+        health_gate: thocky_core.PollGate.new(thocky_core.BackoffSchedule.spaced(2500))
+        recording_key: false
+        recording_macro: false
+        macro_key_idx: 0
+        pressed_keys: Set.new()
+        encoder_pressed: false
+        awaiting_button_detect: false
+        press_started_ms: .None
+        press_elapsed_ms: 0
+        last_hold_ms: .None
+        reconnecting: false
+        rx_flash_text: .None
+        rx_flash_seq: 0
+        toasts: []
+        next_toast_id: 1
+        label_text: move initial_label
+        layer_name_text: move initial_layer_name
+        macro_slot_name: move initial_macro_name
+        picker_search: ""
+        macro_text: ""
+        macro_delay: "150"
+        profile_path_text: "thocky-profile.json"
+        pending_clipboard: .None
+        available_update: .None
+        update_status_text: "v${thocky_core.APP_VERSION}"
+        update_in_progress: false
+        startup_update_checked: false
+        startup_tick_count: 0
+        should_exit_for_update: false
+        hw: move hw
+        pending_hw_cmds: []
+        store: move store
+        config: move config
+        logger: move logger
+        udev_script_path: udev_script_path.clone()
+    }
+}
+
+pub fn AppState.with_runtime(
+    config: thocky_core.AppConfig,
+    logger: thocky_core.DiagnosticLogger,
+    is_scene_run: bool,
+) -> AppState needs { std.sys.Fs, std.sys.Clock } {
+    let store: Option<thocky_core.FileWorkspaceStore> = if is_scene_run {
+        .None
+    } else {
+        match config.state_path {
+            .Some(p) => .Some(thocky_core.FileWorkspaceStore.new(p))
+            .None => .None
+        }
+    }
+    let ws = match store {
+        .Some(st) => {
+            let loaded = try {
+                Result<Option<thocky_core.WorkspaceState>, thocky_core.WorkspaceError>.Ok(st.load()?)
+            } catch {
+                err => Result<Option<thocky_core.WorkspaceState>, thocky_core.WorkspaceError>.Err(move err)
+            }
+            match move loaded {
+                .Ok(.Some(w)) => w
+                .Ok(.None) => thocky_core.WorkspaceState.default()
+                .Err(err) => {
+                    logger.log("failed loading persisted workspace (${err.describe()}) — using defaults")
+                    thocky_core.WorkspaceState.default()
+                }
+            }
+        }
+        .None => thocky_core.WorkspaceState.default()
+    }
+    let hw: Option<thocky_core.HardwareController> = if is_scene_run {
+        .None
+    } else {
+        .Some(thocky_core.HardwareController.live(config.clone(), logger.clone()))
+    }
+    let udev = config.udev_script_path.clone()
+    let state = AppState.from_workspace(
+        move ws,
+        move hw,
+        move store,
+        config.clone(),
+        logger.clone(),
+        udev,
+    )
+    if !is_scene_run {
+        state.queue_hw(thocky_core.HwCommand.ProbeSystemHealth)
+        state.queue_hw(thocky_core.HwCommand.ScanAndAutoConnect { notify_if_locked: false })
+    }
+    state
+}
+
+pub fn AppState.desired_poll_ms(s: AppState) -> i64 {
+    match s.hw {
+        .Some(ctrl) => {
+            if ctrl.is_via_connected() {
+                ctrl.poll_wait_ms().to_i64()
+            } else {
+                50
+            }
+        }
+        .None => 50
+    }
+}
+
+pub fn AppState.shutdown(mut s: AppState) needs { thocky_core.PlatformNative } {
+    let hw_opt = std.mem.take(mut s.hw)
+    if hw_opt is .Some(ctrl) {
+        ctrl.shutdown()
+        s.hw = .Some(move ctrl)
+    }
+}
+
+pub fn AppState.persist(s: AppState) needs { std.sys.Fs, std.sys.Clock } {
+    if s.store is .Some(st) {
+        let _ = try {
+            st.save(s.workspace)?
+        } catch {
+            err => s.logger.log("workspace persist failed: ${err.describe()}")
+        }
+    }
+}
+
+pub fn AppState.queue_hw(mut s: AppState, move cmd: thocky_core.HwCommand) {
+    s.pending_hw_cmds.push(move cmd)
+}
+
+pub fn AppState.sync_label_edit(mut s: AppState) {
+    s.label_text = s.workspace.selected_entry_cloned().label
+    if !s.workspace.layers.is_empty() {
+        s.layer_name_text = s.workspace.layers[s.workspace.clamped_layer_idx()].name.clone()
+    }
+    if s.active_macro_slot < s.workspace.via_macros.len() {
+        s.macro_slot_name = s.workspace.via_macros[s.active_macro_slot].name.clone()
+    }
+}
+
+pub fn AppState.supports_gesture(s: AppState, kind: thocky_core.GestureKind) -> bool {
+    kind == thocky_core.GestureKind.Tap
+        || !(s.workspace.selected_target == thocky_core.SelectedTarget.EncoderCw
+            || s.workspace.selected_target == thocky_core.SelectedTarget.EncoderCcw)
+}
+
+/// Summary pills for all assigned gestures on the selected key (shown when extra gestures are collapsed).
+pub fn AppState.gesture_summary_pills(s: AppState) -> Vec<str> {
+    let entry = s.workspace.selected_entry_cloned()
+    let out: Vec<str> = []
+    for kind in thocky_core.GestureKind.all() {
+        if entry.gesture_cloned(kind) is .Some(act) {
+            let lbl = if act.label.is_empty() {
+                thocky_core.lookup_by_qmk_code(act.qmk_code).label
+            } else {
+                act.label.clone()
+            }
+            out.push("${kind.badge()} $lbl")
+        }
+    }
+    out
+}
+
+/// Live VIA/Vial EEPROM macro byte budget `(used_bytes, capacity_bytes)`.
+pub fn AppState.macro_eeprom_usage(s: AppState) -> (u64, u64) {
+    let (count, cap, ext): (u64, u64, bool) = match s.connection {
+        .Via { info } => (info.macro_count, info.macro_buffer_size, info.supports_ext_macros())
+        .Offline => (16, 256, true)
+    }
+    let slots: Vec<thocky_core.ViaMacroSlot> = []
+    let i: u64 = 0
+    while i < count && i < s.workspace.via_macros.len() {
+        slots.push(s.workspace.via_macros[i].clone())
+        i += 1
+    }
+    let encoded = thocky_core.encode_via_macros(slots, ext)
+    (encoded.len(), cap)
+}
+
+pub fn AppState.select_target(mut s: AppState, target: thocky_core.SelectedTarget) {
+    // If swap mode is armed and user clicked a different target, swap both bindings cleanly!
+    if s.swap_source is .Some((src_layer, src_target)) {
+        s.swap_source = .None
+        if src_layer == s.workspace.active_layer_idx && src_target != target {
+            s.swap_targets(src_target, target)
+            return
+        }
+    }
+    s.pending_binding = .None
+    s.workspace.selected_target = target
+    s.recording_key = false
+    s.recording_macro = false
+    s.renaming_key = false
+    let entry = s.workspace.selected_entry_cloned()
+    if target == thocky_core.SelectedTarget.EncoderCw || target == thocky_core.SelectedTarget.EncoderCcw {
+        s.active_gesture = .Tap
+        s.show_extra_gestures = false
+    } else {
+        s.show_extra_gestures = entry.has_extra_gestures()
+    }
+    if entry.gesture_cloned(s.active_gesture) is .Some(act) {
+        if act.macro_slot() is .Some(slot) {
+            s.active_macro_slot = slot
+        }
+    }
+    s.sync_label_edit()
+}
+
+pub fn AppState.swap_targets(
+    mut s: AppState,
+    a: thocky_core.SelectedTarget,
+    b: thocky_core.SelectedTarget,
+) {
+    let layer_idx = s.workspace.clamped_layer_idx()
+    let prev_target = s.workspace.selected_target
+    s.workspace.selected_target = a
+    let entry_a = s.workspace.selected_entry_cloned()
+    s.workspace.selected_target = b
+    let entry_b = s.workspace.selected_entry_cloned()
+
+    s.workspace.set_entry_at(layer_idx, a, entry_b.clone())
+    s.workspace.set_entry_at(layer_idx, b, entry_a.clone())
+
+    s.workspace.selected_target = a
+    s.push_selected_target_to_hw()
+    s.workspace.selected_target = b
+    s.push_selected_target_to_hw()
+
+    // Select destination target and record undo for target b
+    s.workspace.selected_target = b
+    s.show_extra_gestures = entry_a.has_extra_gestures()
+    s.sync_label_edit()
+    let _ = prev_target
+    s.push_toast("✓ Swapped key bindings", .Success)
+}
+
+pub fn AppState.copy_selected_key(mut s: AppState) {
+    let entry = s.workspace.selected_entry_cloned()
+    let lbl = entry.display_label()
+    s.copied_key = .Some(move entry)
+    s.push_toast("Copied \"$lbl\" — select another key and click Paste", .Info)
+}
+
+pub fn AppState.paste_selected_key(mut s: AppState) {
+    let clip_opt = match s.copied_key {
+        .Some(c) => Option<thocky_core.KeyEntry>.Some(c.clone())
+        .None => Option<thocky_core.KeyEntry>.None
+    }
+    let .Some(pasted) = clip_opt else {
+        s.push_toast("Nothing copied yet.", .Warning)
+        return
+    }
+    // Clear td_slot so pasting never steals another key's Vial Tap Dance slot
+    pasted.td_slot = .None
+    let before = s.workspace.selected_entry_cloned()
+    if s.binding_error(pasted) is .Some(reason) {
+        s.push_toast(reason, .Warning)
+        return
+    }
+    if s.needs_app(pasted) && pasted.app_mode.is_none() {
+        s.pending_binding = .Some(move pasted)
+        return
+    }
+    s.commit_binding(move before, move pasted)
+    s.push_toast("✓ Pasted key binding", .Success)
+}
+
+pub fn AppState.select_gesture(mut s: AppState, kind: thocky_core.GestureKind) {
+    if !s.supports_gesture(kind) {
+        return
+    }
+    s.active_gesture = kind
+    if kind != thocky_core.GestureKind.Tap {
+        s.show_extra_gestures = true
+    }
+    s.recording_key = false
+    s.recording_macro = false
+    let entry = s.workspace.selected_entry_cloned()
+    if entry.gesture_cloned(kind) is .Some(act) {
+        if act.macro_slot() is .Some(slot) {
+            s.active_macro_slot = slot
+        }
+    }
+    s.sync_label_edit()
+}
+
+pub fn AppState.select_layer(mut s: AppState, idx: u64) {
+    if idx < s.workspace.layers.len() {
+        s.pending_binding = .None
+        s.swap_source = .None
+        s.renaming_layer = false
+        s.workspace.active_layer_idx = idx
+        s.recording_key = false
+        s.recording_macro = false
+        s.sync_label_edit()
+        s.sync_host_gestures()
+    }
+}
+
+pub fn AppState.toggle_single_button_mode(mut s: AppState) {
+    s.workspace.single_button_mode = !s.workspace.single_button_mode
+    s.awaiting_button_detect = false
+    if s.workspace.single_button_mode {
+        if s.workspace.pinned_target is .Some(pin) {
+            s.select_target(pin)
+        }
+    }
+}
+
+pub fn AppState.sync_host_gestures(mut s: AppState) {
+    if s.connection.is_via_or_vial() {
+        let (_, bindings, macros) = thocky_core.build_host_bindings_from_workspace(s.workspace)
+        s.queue_hw(thocky_core.HwCommand.SyncHostGestures {
+            bindings: move bindings
+            macros: move macros
+        })
+    }
+}
+
+priv fn AppState.needs_app(s: AppState, entry: thocky_core.KeyEntry) -> bool {
+    match s.connection {
+        .Via { info } => {
+            let has_valid_td = match entry.td_slot {
+                .Some(sl) => sl < info.tap_dance_count
+                .None => false
+            }
+            thocky_core.needs_host_gestures_on_plain_via(entry)
+                && (s.connection.basic_via_only()
+                    || (!has_valid_td && s.workspace.allocate_td_slot(info.tap_dance_count).is_none()))
+        }
+        .Offline => false
+    }
+}
+
+priv fn AppState.binding_error(s: AppState, entry: thocky_core.KeyEntry) -> Option<str> {
+    match s.connection {
+        .Via { info } => {
+            if s.workspace.active_layer_idx >= info.layer_count {
+                return .Some("This layer doesn't exist on the board. Select an onboard layer.")
+            }
+            for kind in thocky_core.GestureKind.all() {
+                if entry.gesture_cloned(kind) is .Some(action) {
+                    if !s.supports_gesture(kind) {
+                        return .Some("This gesture needs firmware with Tap Dance support.")
+                    }
+                    if action.macro_slot() is .Some(slot) {
+                        if slot >= info.macro_count {
+                            return .Some("This macro slot isn't available on the board.")
+                        }
+                    }
+                }
+            }
+            .None
+        }
+        .Offline => .None
+    }
+}
+
+pub fn AppState.add_layer(mut s: AppState) {
+    if s.connection.is_via_or_vial() {
+        s.push_toast("The board firmware sets the layer count.", .Info)
+        return
+    }
+    let idx = s.workspace.layers.len()
+    let keys: Vec<thocky_core.KeyEntry> = []
+    let i: u64 = 0
+    while i < 12 {
+        let num = i + 1
+        keys.push(thocky_core.KeyEntry.simple("Key $num", 0x0000u16, []))
+        i += 1
+    }
+    s.workspace.layers.push(thocky_core.Layer {
+        id: "layer-$idx"
+        filename: "layer_$idx"
+        name: "Layer $idx"
+        keys: move keys
+        encoder: thocky_core.EncoderBindings.default()
+    })
+    s.select_layer(idx)
+}
+
+pub fn AppState.duplicate_active_layer(mut s: AppState) {
+    if s.connection.is_via_or_vial() {
+        s.push_toast("The board firmware sets the layer count.", .Info)
+        return
+    }
+    if s.workspace.layers.is_empty() {
+        return
+    }
+    let cur = s.workspace.layers[s.workspace.clamped_layer_idx()].clone()
+    let idx = s.workspace.layers.len()
+    cur.id = "layer-$idx"
+    cur.filename = "layer_$idx"
+    cur.name = "${cur.name} Copy"
+    s.workspace.layers.push(move cur)
+    s.select_layer(idx)
+    s.push_toast("✓ Duplicated layer", .Success)
+}
+
+pub fn AppState.move_active_layer(mut s: AppState, delta: i64) {
+    if s.connection.is_via_or_vial() {
+        s.push_toast("Onboard VIA layers have fixed indices.", .Info)
+        return
+    }
+    let idx = s.workspace.clamped_layer_idx()
+    let dst_i = idx.to_i64() + delta
+    if dst_i < 0 || dst_i.to_u64() >= s.workspace.layers.len() {
+        return
+    }
+    let dst = dst_i.to_u64()
+    let a = s.workspace.layers[idx].clone()
+    let b = s.workspace.layers[dst].clone()
+    let _ = try { std.Vec.replace(mut s.workspace.layers, idx, move b)? } catch { std.NotFound {} => thocky_core.Layer { id: "", filename: "", name: "", keys: [], encoder: thocky_core.EncoderBindings.default() } }
+    let _ = try { std.Vec.replace(mut s.workspace.layers, dst, move a)? } catch { std.NotFound {} => thocky_core.Layer { id: "", filename: "", name: "", keys: [], encoder: thocky_core.EncoderBindings.default() } }
+    s.workspace.active_layer_idx = dst
+    s.sync_label_edit()
+}
+
+pub fn AppState.rename_active_layer(mut s: AppState, text: str) {
+    s.layer_name_text = text.clone()
+    let idx = s.workspace.clamped_layer_idx()
+    if idx < s.workspace.layers.len() {
+        let layer = s.workspace.layers[idx].clone()
+        layer.name = text.clone()
+        let dummy = thocky_core.Layer { id: "", filename: "", name: "", keys: [], encoder: thocky_core.EncoderBindings.default() }
+        let _ = try { std.Vec.replace(mut s.workspace.layers, idx, move layer)? } catch { std.NotFound {} => dummy }
+    }
+}
+
+pub fn AppState.set_layout(mut s: AppState, layout_id: str) {
+    s.pending_binding = .None
+    s.undo_stack = []
+    s.redo_stack = []
+    s.swap_source = .None
+    s.workspace.layout_id = layout_id.clone()
+    s.workspace.selected_target = thocky_core.SelectedTarget.Key { index: 0 }
+    s.active_gesture = .Tap
+    s.sync_label_edit()
+    s.queue_hw(thocky_core.HwCommand.SetMatrixPollLayout { layout_id: s.workspace.layout_id.clone() })
+    s.sync_host_gestures()
+}
+
+pub fn AppState.adjust_term_ms(mut s: AppState, delta: i32) {
+    let cur = s.workspace.selected_entry_cloned()
+    if s.connection.basic_via_only() && cur.app_mode.is_none() {
+        return
+    }
+    cur.term_ms = cur.term_ms.adjust(delta)
+    s.workspace.set_selected_entry(move cur)
+    s.push_selected_target_to_hw()
+}
+
+priv fn AppState.remember_binding(mut s: AppState, move before: thocky_core.KeyEntry) {
+    let after = s.workspace.selected_entry_cloned()
+    if before != after {
+        s.undo_stack.push(BindingEdit {
+            layer_idx: s.workspace.active_layer_idx
+            target: s.workspace.selected_target
+            before: move before
+            after: move after
+        })
+        if s.undo_stack.len() > 20 {
+            let trimmed: Vec<BindingEdit> = []
+            let i: u64 = 1
+            while i < s.undo_stack.len() {
+                trimmed.push(s.undo_stack[i].clone())
+                i += 1
+            }
+            s.undo_stack = move trimmed
+        }
+        s.redo_stack = []
+    }
+}
+
+priv fn AppState.td_slot_taken_by_other(
+    s: AppState,
+    slot: u8,
+    layer_idx: u64,
+    target: thocky_core.SelectedTarget,
+) -> bool {
+    let li: u64 = 0
+    while li < s.workspace.layers.len() {
+        let layer = s.workspace.layers[li]
+        let ki: u64 = 0
+        while ki < layer.keys.len() {
+            if (li != layer_idx || target != thocky_core.SelectedTarget.Key { index: ki })
+                && layer.keys[ki].td_slot == .Some(slot)
+            {
+                return true
+            }
+            ki += 1
+        }
+        if (li != layer_idx || target != thocky_core.SelectedTarget.EncoderPress)
+            && layer.encoder.press.td_slot == .Some(slot)
+        {
+            return true
+        }
+        li += 1
+    }
+    false
+}
+
+pub fn AppState.can_undo_binding(s: AppState) -> bool {
+    if s.undo_stack.is_empty() {
+        return false
+    }
+    let top = s.undo_stack[s.undo_stack.len() - 1]
+    let slot_conflict = if s.connection.is_vial() {
+        match top.before.td_slot {
+            .Some(sl) => s.td_slot_taken_by_other(sl, top.layer_idx, top.target)
+            .None => false
+        }
+    } else {
+        false
+    }
+    !slot_conflict
+        && top.layer_idx == s.workspace.active_layer_idx
+        && top.target == s.workspace.selected_target
+        && top.after == s.workspace.selected_entry_cloned()
+}
+
+pub fn AppState.can_redo_binding(s: AppState) -> bool {
+    if s.redo_stack.is_empty() {
+        return false
+    }
+    let top = s.redo_stack[s.redo_stack.len() - 1]
+    let slot_conflict = if s.connection.is_vial() {
+        match top.after.td_slot {
+            .Some(sl) => s.td_slot_taken_by_other(sl, top.layer_idx, top.target)
+            .None => false
+        }
+    } else {
+        false
+    }
+    !slot_conflict
+        && top.layer_idx == s.workspace.active_layer_idx
+        && top.target == s.workspace.selected_target
+        && top.before == s.workspace.selected_entry_cloned()
+}
+
+pub fn AppState.undo_last_binding(mut s: AppState) {
+    if !s.can_undo_binding() {
+        return
+    }
+    let popped = try { Option<BindingEdit>.Some(s.undo_stack.pop()?) } catch { std.NotFound {} => Option<BindingEdit>.None }
+    if popped is .Some(edit) {
+        if s.connection.is_via_or_vial() {
+            s.in_flight_rollback = .Some((
+                s.workspace.active_layer_idx,
+                s.workspace.selected_target,
+                s.workspace.selected_entry_cloned(),
+            ))
+            s.save_status = .Saving
+        }
+        let before = edit.before.clone()
+        s.redo_stack.push(move edit)
+        s.workspace.set_selected_entry(move before)
+        s.show_extra_gestures = s.workspace.selected_entry_cloned().has_extra_gestures()
+        let g = s.active_gesture
+        s.select_gesture(g)
+        s.sync_label_edit()
+        s.push_selected_target_to_hw()
+    }
+}
+
+pub fn AppState.redo_last_binding(mut s: AppState) {
+    if !s.can_redo_binding() {
+        return
+    }
+    let popped = try { Option<BindingEdit>.Some(s.redo_stack.pop()?) } catch { std.NotFound {} => Option<BindingEdit>.None }
+    if popped is .Some(edit) {
+        if s.connection.is_via_or_vial() {
+            s.in_flight_rollback = .Some((
+                s.workspace.active_layer_idx,
+                s.workspace.selected_target,
+                s.workspace.selected_entry_cloned(),
+            ))
+            s.save_status = .Saving
+        }
+        let after = edit.after.clone()
+        s.undo_stack.push(move edit)
+        s.workspace.set_selected_entry(move after)
+        s.show_extra_gestures = s.workspace.selected_entry_cloned().has_extra_gestures()
+        let g = s.active_gesture
+        s.select_gesture(g)
+        s.sync_label_edit()
+        s.push_selected_target_to_hw()
+    }
+}
+
+pub fn AppState.apply_action_to_active_gesture(mut s: AppState, move action: thocky_core.GestureAction) {
+    let before = s.workspace.selected_entry_cloned()
+    let candidate = before.clone()
+    candidate.set_gesture(s.active_gesture, move action)
+    if s.binding_error(candidate) is .Some(reason) {
+        s.push_toast(reason, .Warning)
+        return
+    }
+    if s.needs_app(candidate) {
+        if candidate.app_mode.is_none()
+            || (candidate.app_mode == .Some(thocky_core.AppGestureMode.KeepTap) && candidate.tap.is_empty())
+        {
+            if candidate.app_mode == .Some(thocky_core.AppGestureMode.KeepTap) && candidate.tap.is_empty() {
+                candidate.app_mode = .None
+            }
+            s.pending_binding = .Some(move candidate)
+            return
+        }
+    } else if s.connection.is_via_or_vial() || !thocky_core.needs_host_gestures_on_plain_via(candidate) {
+        candidate.app_mode = .None
+    }
+    s.commit_binding(move before, move candidate)
+}
+
+pub fn AppState.choose_app_mode(mut s: AppState, mode: thocky_core.AppGestureMode) {
+    let pending = std.mem.take(mut s.pending_binding)
+    if pending is .Some(candidate) {
+        let before = s.workspace.selected_entry_cloned()
+        candidate.app_mode = .Some(mode)
+        s.commit_binding(move before, move candidate)
+    }
+}
+
+priv fn AppState.commit_binding(
+    mut s: AppState,
+    move before: thocky_core.KeyEntry,
+    move candidate: thocky_core.KeyEntry,
+) {
+    if candidate.gesture_cloned(s.active_gesture) is .Some(act) {
+        if act.macro_slot() is .Some(slot) {
+            s.active_macro_slot = slot
+        }
+    }
+    if s.connection.is_via_or_vial() {
+        s.in_flight_rollback = .Some((
+            s.workspace.active_layer_idx,
+            s.workspace.selected_target,
+            before.clone(),
+        ))
+        s.save_status = .Saving
+    }
+    let assigned_code = match candidate.gesture_cloned(s.active_gesture) {
+        .Some(g) => g.qmk_code
+        .None => 0u16
+    }
+    s.workspace.set_selected_entry(move candidate)
+    s.show_extra_gestures = s.workspace.selected_entry_cloned().has_extra_gestures()
+    s.sync_label_edit()
+    s.push_selected_target_to_hw()
+    s.remember_binding(move before)
+    if thocky_core.find_layer_trap_target(s.workspace, assigned_code) is .Some(trap_l) {
+        s.layer_trap = .Some(trap_l)
+    }
+}
+
+pub fn AppState.apply_key_def(mut s: AppState, def: thocky_core.KeyDef) {
+    s.recording_key = false
+    s.apply_action_to_active_gesture(def.to_gesture_action())
+}
+
+pub fn AppState.bind_macro_slot_to_active_gesture(mut s: AppState, slot: u64) {
+    let code = 0x7700u16 | (slot.to_u16() & 0x0Fu16)
+    let (lbl, steps): (str, Vec<thocky_core.MacroStep>) = if slot < s.workspace.via_macros.len() {
+        let m = s.workspace.via_macros[slot].clone()
+        let name = if m.name.trim().is_empty() { "M$slot" } else { m.name.trim() }
+        (move name, move m.steps)
+    } else {
+        ("M$slot", [])
+    }
+    s.active_macro_slot = slot
+    s.apply_action_to_active_gesture(thocky_core.GestureAction.new(lbl, code, move steps))
+}
+
+pub fn AppState.clear_active_gesture(mut s: AppState) {
+    s.apply_action_to_active_gesture(thocky_core.GestureAction.empty())
+}
+
+pub fn AppState.clear_entire_key(mut s: AppState) {
+    let before = s.workspace.selected_entry_cloned()
+    if s.connection.is_via_or_vial() {
+        s.in_flight_rollback = .Some((
+            s.workspace.active_layer_idx,
+            s.workspace.selected_target,
+            before.clone(),
+        ))
+        s.save_status = .Saving
+    }
+    s.workspace.set_selected_entry(thocky_core.KeyEntry.empty())
+    s.show_extra_gestures = false
+    s.active_gesture = .Tap
+    s.sync_label_edit()
+    s.push_selected_target_to_hw()
+    s.remember_binding(move before)
+}
+
+pub fn AppState.push_selected_target_to_hw(mut s: AppState) {
+    let target = s.workspace.selected_target
+    let layer_idx = s.workspace.active_layer_idx
+    let layout_id = s.workspace.layout_id.clone()
+    let current = s.workspace.selected_entry_cloned()
+
+    if s.binding_error(current) is .Some(reason) {
+        s.push_toast(reason, .Warning)
+        return
+    }
+    if s.needs_app(current) && current.app_mode.is_none() {
+        s.pending_binding = .Some(move current)
+        return
+    }
+    s.sync_host_gestures()
+
+    match s.connection {
+        .Via { info } => {
+            let can_vial_td = info.is_vial()
+                && info.tap_dance_count > 0u8
+                && current.app_mode.is_none()
+                && (current.td_slot.is_some()
+                    || s.workspace.allocate_td_slot(info.tap_dance_count).is_some())
+            if can_vial_td {
+                let is_enc_dir = target == thocky_core.SelectedTarget.EncoderCw
+                    || target == thocky_core.SelectedTarget.EncoderCcw
+                let has_multi = !is_enc_dir && current.has_extra_gestures()
+                if has_multi && info.tap_dance_count > 0u8 {
+                    let slot_opt: Option<u8> = match current.td_slot {
+                        .Some(sl) if sl < info.tap_dance_count => .Some(sl)
+                        _ => s.workspace.allocate_td_slot(info.tap_dance_count)
+                    }
+                    match slot_opt {
+                        .Some(slot) => {
+                            let updated = current.clone()
+                            updated.td_slot = .Some(slot)
+                            let td = thocky_core.VialTapDanceEntry {
+                                on_tap: updated.tap.qmk_code
+                                on_hold: match updated.hold {
+                                    .Some(g) => g.qmk_code
+                                    .None => 0u16
+                                }
+                                on_double_tap: match updated.double_tap {
+                                    .Some(g) => g.qmk_code
+                                    .None => 0u16
+                                }
+                                on_tap_hold: match updated.tap_hold {
+                                    .Some(g) => g.qmk_code
+                                    .None => 0u16
+                                }
+                                tapping_term_ms: updated.term_ms.as_u16()
+                            }
+                            let summary = "TD($slot) ${updated.display_label()}"
+                            s.workspace.set_selected_entry(move updated)
+                            s.queue_hw(thocky_core.HwCommand.WriteVialTapDanceAndKey {
+                                layer_idx
+                                target
+                                td_slot: slot
+                                entry: td
+                                layout_id: move layout_id
+                                summary: move summary
+                            })
+                        }
+                        .None => {
+                            s.push_toast("All ${info.tap_dance_count} Vial Tap Dance slots are in use.", .Warning)
+                        }
+                    }
+                } else {
+                    let updated = current.clone()
+                    updated.td_slot = .None
+                    let kc = updated.tap.qmk_code
+                    let summary = updated.display_label()
+                    s.workspace.set_selected_entry(move updated)
+                    s.queue_hw(thocky_core.HwCommand.WriteKeycode {
+                        layer_idx
+                        target
+                        keycode: kc
+                        layout_id: move layout_id
+                        summary: move summary
+                    })
+                }
+            } else {
+                let kc = thocky_core.onboard_keycode(current)
+                let summary = match current.app_mode {
+                    .Some(.AppOnly) => "blank key (gestures run in app)"
+                    .Some(.KeepTap) => "${current.tap.label} (extra gestures run in app)"
+                    .None => current.display_label()
+                }
+                s.queue_hw(thocky_core.HwCommand.WriteKeycode {
+                    layer_idx
+                    target
+                    keycode: kc
+                    layout_id: move layout_id
+                    summary: move summary
+                })
+            }
+        }
+        .Offline => {
+            for dev in s.last_scan.via_hid_devices {
+                if dev.is_via_raw_hid && !dev.accessible {
+                    s.push_toast("Preview only — unlock udev rules to connect ${dev.path}.", .Warning)
+                    break
+                }
+            }
+        }
+    }
+}
+
+// ── Macro Step Editing ──────────────────────────────────────────────────
+
+pub fn AppState.active_macro_steps(s: AppState) -> Vec<thocky_core.MacroStep> {
+    if s.active_macro_slot < s.workspace.via_macros.len() {
+        s.workspace.via_macros[s.active_macro_slot].steps.clone()
+    } else {
+        []
+    }
+}
+
+pub fn AppState.set_active_macro_slot_name(mut s: AppState, name: str) {
+    s.macro_slot_name = name.clone()
+    if s.active_macro_slot < s.workspace.via_macros.len() {
+        let slot = s.workspace.via_macros[s.active_macro_slot].clone()
+        slot.name = name.clone()
+        let _ = try { std.Vec.replace(mut s.workspace.via_macros, s.active_macro_slot, move slot)? } catch { std.NotFound {} => thocky_core.ViaMacroSlot { id: 0, steps: [] } }
+    }
+}
+
+pub fn AppState.push_macro_step(mut s: AppState, move step: thocky_core.MacroStep) {
+    if s.active_macro_slot < s.workspace.via_macros.len() {
+        let slot = s.workspace.via_macros[s.active_macro_slot].clone()
+        slot.steps.push(move step)
+        let _ = try { std.Vec.replace(mut s.workspace.via_macros, s.active_macro_slot, move slot)? } catch { std.NotFound {} => thocky_core.ViaMacroSlot { id: 0, steps: [] } }
+        s.sync_host_gestures()
+    }
+}
+
+pub fn AppState.remove_macro_step(mut s: AppState, idx: u64) {
+    let steps = s.active_macro_steps()
+    if idx >= steps.len() {
+        return
+    }
+    let next: Vec<thocky_core.MacroStep> = []
+    let i: u64 = 0
+    while i < steps.len() {
+        if i != idx {
+            next.push(steps[i].clone())
+        }
+        i += 1
+    }
+    s.replace_active_macro_steps(move next)
+}
+
+pub fn AppState.move_macro_step(mut s: AppState, idx: u64, delta: i64) {
+    let steps = s.active_macro_steps()
+    let target_i = idx.to_i64() + delta
+    if target_i < 0 || target_i.to_u64() >= steps.len() || idx >= steps.len() {
+        return
+    }
+    let dst = target_i.to_u64()
+    let a = steps[idx].clone()
+    let b = steps[dst].clone()
+    let _ = try { std.Vec.replace(mut steps, idx, move b)? } catch { std.NotFound {} => thocky_core.MacroStep.Raw { code: "" } }
+    let _ = try { std.Vec.replace(mut steps, dst, move a)? } catch { std.NotFound {} => thocky_core.MacroStep.Raw { code: "" } }
+    s.replace_active_macro_steps(move steps)
+}
+
+priv fn AppState.replace_active_macro_steps(mut s: AppState, move steps: Vec<thocky_core.MacroStep>) {
+    if s.active_macro_slot < s.workspace.via_macros.len() {
+        let prev_name = s.workspace.via_macros[s.active_macro_slot].name.clone()
+        let slot = thocky_core.ViaMacroSlot { id: s.active_macro_slot, name: move prev_name, steps: move steps }
+        let _ = try { std.Vec.replace(mut s.workspace.via_macros, s.active_macro_slot, move slot)? } catch { std.NotFound {} => thocky_core.ViaMacroSlot { id: 0, steps: [] } }
+        s.sync_host_gestures()
+    }
+}
+
+pub fn AppState.write_via_macros_to_board(mut s: AppState) {
+    match s.connection {
+        .Via { info } => {
+            if !s.macro_bank_read || info.macro_count == 0 || s.workspace.via_macros.len() < info.macro_count {
+                s.push_toast("No complete macro bank available. Re-read the board.", .Warning)
+                return
+            }
+            let slots: Vec<thocky_core.ViaMacroSlot> = []
+            let i: u64 = 0
+            while i < info.macro_count {
+                slots.push(s.workspace.via_macros[i].clone())
+                i += 1
+            }
+            let all_ok = true
+            for slot in slots {
+                for step in slot.steps {
+                    let ok = match step {
+                        .Text { value } => is_via_macro_ascii(value)
+                        .Delay { ms } => ms <= 64_000u32
+                        .Tap { code } | .Key { code } | .Release { code } | .Media { code } => {
+                            match thocky_core.cp_name_to_qmk_basic(code) {
+                                .Some(c) => {
+                                    let is_basic_kbd = (c >= 0x0004u16 && c <= 0x00A4u16)
+                                        || (c >= 0x00E0u16 && c <= 0x00E7u16)
+                                    is_basic_kbd || info.supports_ext_macros()
+                                }
+                                .None => false
+                            }
+                        }
+                        .Mouse { .. } | .Raw { .. } => false
+                    }
+                    if !ok {
+                        all_ok = false
+                        break
+                    }
+                }
+            }
+            if !all_ok {
+                s.push_toast("The board can't encode every macro step. Nothing written.", .Warning)
+                return
+            }
+            let bytes = thocky_core.encode_via_macros(slots, info.supports_ext_macros())
+            if bytes.len() > info.macro_buffer_size {
+                s.push_toast("Macros exceed the board's storage (${bytes.len()}/${info.macro_buffer_size} B). Nothing written.", .Warning)
+                return
+            }
+            s.queue_hw(thocky_core.HwCommand.WriteViaMacros { bytes: move bytes })
+        }
+        .Offline => s.push_toast("Connect a VIA / Vial board to write macros to EEPROM.", .Warning)
+    }
+}
+
+priv fn is_via_macro_ascii(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b > 127u8 || b == 0u8 || b == 1u8 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn AppState.primary_sync_action(mut s: AppState) {
+    match s.connection {
+        .Via { .. } => {
+            s.queue_hw(thocky_core.HwCommand.ReadViaAll { layout_id: s.workspace.layout_id.clone() })
+        }
+        .Offline => {
+            s.devices_modal_open = true
+            s.queue_hw(thocky_core.HwCommand.ScanOnly)
+        }
+    }
+}
+
+pub fn AppState.push_toast(mut s: AppState, message: str, kind: ToastKind) {
+    let id = s.next_toast_id
+    s.next_toast_id += 1
+    s.toasts.push(ToastItem { id, message: message.clone(), kind })
+    if s.toasts.len() > 3 {
+        let trimmed: Vec<ToastItem> = []
+        let i: u64 = 1
+        while i < s.toasts.len() {
+            trimmed.push(s.toasts[i].clone())
+            i += 1
+        }
+        s.toasts = move trimmed
+    }
+}
+
+pub fn AppState.push_toast_timed(mut s: AppState, message: str, kind: ToastKind, mut cmds: ui.Cmds<Msg>) {
+    let id = s.next_toast_id
+    s.push_toast(message, kind)
+    cmds.after(std.time.millis(3400), Msg.DismissToast { id })
+}
+
+pub fn AppState.flash_rx(mut s: AppState, label: str, mut cmds: ui.Cmds<Msg>) {
+    s.rx_flash_seq += 1
+    let seq = s.rx_flash_seq
+    s.rx_flash_text = .Some(label.clone())
+    cmds.after(std.time.millis(1000), Msg.ClearRxFlash { seq })
+}
+
+/// Build a diagnostic support report (platform, board info, host input backend, recent log lines).
+pub fn AppState.build_debug_report(s: AppState) -> str needs { std.sys.Fs } {
+    let os_name = if std.os.windows() { "Windows" } else if std.os.macos() { "macOS" } else { "Linux" }
+    let conn = match s.connection {
+        .Via { info } => "VIA v${info.protocol_version} · ${info.product_name} (${info.path}, layers=${info.layer_count}, macros=${info.macro_count}, buf=${info.macro_buffer_size}B, td=${info.tap_dance_count})"
+        .Offline => "Offline"
+    }
+    let tail = s.logger.read_tail(40)
+    "=== Thocky Debug Report ===\nPlatform: $os_name\nConnection: $conn\nLayout: ${s.workspace.layout_id}\nInput Backend: ${s.system_health.input_summary()}\nAutostart: ${s.system_health.autostart_enabled}\nDaemon Service: installed=${s.system_health.daemon_service_installed}, active=${s.system_health.daemon_service_active}\n--- Recent Logs ---\n$tail\n"
+}
+
+// ── Hardware Events & VIA State Loading ─────────────────────────────────
+
+pub fn AppState.apply_hardware_event(
+    mut s: AppState,
+    move event: thocky_core.HardwareEvent,
+    mut cmds: ui.Cmds<Msg>,
+) {
+    s.apply_hardware_event_at(move event, 0, mut cmds)
+}
+
+pub fn AppState.apply_hardware_event_at(
+    mut s: AppState,
+    move event: thocky_core.HardwareEvent,
+    now_ms_val: u64,
+    mut cmds: ui.Cmds<Msg>,
+) {
+    match move event {
+        .ScanUpdated { scan } => {
+            s.last_scan = move scan
+        }
+        .HealthUpdated { health } => {
+            s.system_health = move health
+        }
+        .ViaConnected { info, dump, notice } => {
+            // Auto-detect board layout from VID/PID/product name on connect
+            if thocky_core.suggest_layout_for_device(info.vid, info.pid, info.product_name) is .Some(det) {
+                if det != s.workspace.layout_id {
+                    s.workspace.layout_id = det.clone()
+                    s.queue_hw(thocky_core.HwCommand.SetMatrixPollLayout { layout_id: move det })
+                }
+            }
+            s.connection = .Via { info: move info }
+            s.reconnecting = false
+            s.devices_modal_open = false
+            s.save_status = .Saved
+            s.in_flight_rollback = .None
+            s.load_via_dump(move dump)
+            s.push_toast_timed(notice, .Success, mut cmds)
+        }
+        .ViaStateReloaded { dump, notice } => {
+            s.save_status = .Saved
+            s.in_flight_rollback = .None
+            s.load_via_dump(move dump)
+            s.push_toast_timed(notice, .Success, mut cmds)
+        }
+        .Disconnected { reconnecting, notice } => {
+            s.pending_binding = .None
+            s.undo_stack = []
+            s.redo_stack = []
+            s.in_flight_rollback = .None
+            s.save_status = .Idle
+            s.connection = .Offline
+            s.reconnecting = reconnecting
+            s.pressed_keys = Set.new()
+            s.encoder_pressed = false
+            s.press_started_ms = .None
+            if !reconnecting {
+                s.devices_modal_open = false
+            }
+            if notice is .Some((msg, lvl)) {
+                s.push_toast_timed(msg, toast_kind_from_notice(lvl), mut cmds)
+            }
+        }
+        .MatrixChanged { layout_id, pressed } => {
+            let layout = thocky_core.layout_by_id(layout_id)
+            let row_off = layout.key_row_offset
+            let cols = layout.cols
+            let max_keys = layout.rows * layout.cols
+            let enc_mat = layout.encoder_press_matrix
+
+            let was_sel_pressed = match s.workspace.selected_target {
+                .Key { index } => s.pressed_keys.contains(index)
+                .EncoderPress => s.encoder_pressed
+                _ => false
+            }
+
+            s.pressed_keys = Set.new()
+            s.encoder_pressed = false
+            let latest_target: Option<thocky_core.SelectedTarget> = .None
+            let latest_label = ""
+            for coord in pressed {
+                let r = coord.0
+                let c = coord.1
+                if enc_mat == .Some((r, c)) {
+                    s.encoder_pressed = true
+                    latest_target = .Some(.EncoderPress)
+                    latest_label = "Encoder Push"
+                } else if r >= row_off {
+                    let idx = (r - row_off) * cols + c
+                    if idx < max_keys {
+                        let _ = s.pressed_keys.insert(idx)
+                        latest_target = .Some(.Key { index: idx })
+                        let num = idx + 1
+                        latest_label = "Button $num"
+                    }
+                }
+            }
+
+            let is_sel_pressed = match s.workspace.selected_target {
+                .Key { index } => s.pressed_keys.contains(index)
+                .EncoderPress => s.encoder_pressed
+                _ => false
+            }
+            if now_ms_val > 0 {
+                if !was_sel_pressed && is_sel_pressed {
+                    s.press_started_ms = .Some(now_ms_val)
+                } else if was_sel_pressed && !is_sel_pressed {
+                    if s.press_started_ms is .Some(t0) {
+                        if now_ms_val >= t0 {
+                            s.last_hold_ms = .Some(now_ms_val - t0)
+                        }
+                    }
+                    s.press_started_ms = .None
+                }
+            }
+
+            if latest_target is .Some(target) {
+                s.flash_rx("Pressed: $latest_label", mut cmds)
+                if s.pending_binding.is_none() && !s.recording_key && !s.recording_macro && s.swap_source.is_none() {
+                    if s.awaiting_button_detect
+                        || (s.workspace.single_button_mode && s.workspace.pinned_target.is_none())
+                    {
+                        s.awaiting_button_detect = false
+                        s.workspace.pinned_target = .Some(target)
+                        s.select_target(target)
+                        s.push_toast_timed("✓ Detected your button: $latest_label", .Success, mut cmds)
+                    } else if !s.workspace.single_button_mode {
+                        s.select_target(target)
+                    }
+                }
+            }
+        }
+        .EvdevKey { event: ev } => {
+            if !s.connection.is_via_or_vial() {
+                let layer_idx = s.workspace.clamped_layer_idx()
+                if layer_idx < s.workspace.layers.len() {
+                    let layer = s.workspace.layers[layer_idx]
+                    let matching: Vec<u64> = []
+                    if ev.qmk_code != 0u16 {
+                        let ki: u64 = 0
+                        while ki < layer.keys.len() {
+                            if layer.keys[ki].tap.qmk_code == ev.qmk_code {
+                                matching.push(ki)
+                            }
+                            ki += 1
+                        }
+                    }
+                    let match_enc = ev.qmk_code != 0u16
+                        && layer.encoder.press.tap.qmk_code == ev.qmk_code
+                    if ev.pressed {
+                        for idx in matching {
+                            let _ = s.pressed_keys.insert(idx)
+                        }
+                        if match_enc {
+                            s.encoder_pressed = true
+                        }
+                        s.flash_rx("USB: ${ev.key_name}", mut cmds)
+                    } else {
+                        for idx in matching {
+                            let _ = s.pressed_keys.remove(idx)
+                        }
+                        if match_enc {
+                            s.encoder_pressed = false
+                        }
+                    }
+                }
+            }
+        }
+        .RxFlash { label } => {
+            s.flash_rx(label, mut cmds)
+        }
+        .WriteSucceeded { .. } => {
+            s.in_flight_rollback = .None
+            s.save_status = .Saved
+        }
+        .WriteFailed { layer_idx, target, message } => {
+            let rb = std.mem.take(mut s.in_flight_rollback)
+            if rb is .Some((rl, rt, prev)) {
+                if rl == layer_idx && rt == target {
+                    s.workspace.set_entry_at(rl, rt, move prev)
+                    s.undo_stack = []
+                    s.redo_stack = []
+                    s.sync_label_edit()
+                    s.sync_host_gestures()
+                }
+            }
+            s.save_status = .Failed { message: message.clone() }
+            s.push_toast_timed(message, .Error, mut cmds)
+        }
+        .Notice { message, level, suppress_if_reconnecting } => {
+            if !(suppress_if_reconnecting && s.reconnecting) {
+                s.push_toast_timed(message, toast_kind_from_notice(level), mut cmds)
+            }
+        }
+    }
+}
+
+priv fn decode_via_entry(kc: u16, tap_dances: Vec<thocky_core.VialTapDanceEntry>) -> thocky_core.KeyEntry {
+    if thocky_core.decode_tap_dance_slot(kc) is .Some(slot) {
+        let si = slot.to_u64()
+        if si < tap_dances.len() {
+            let td = tap_dances[si]
+            let tap_l = thocky_core.lookup_by_qmk_code(td.on_tap)
+            let lbl = if tap_l.label.is_empty() || td.on_tap == 0u16 { "TD($slot)" } else { tap_l.label.clone() }
+            let double_tap = if td.on_double_tap != 0u16 {
+                let l = thocky_core.lookup_by_qmk_code(td.on_double_tap)
+                Option<thocky_core.GestureAction>.Some(thocky_core.GestureAction.new(l.label, td.on_double_tap, move l.steps))
+            } else {
+                Option<thocky_core.GestureAction>.None
+            }
+            let hold = if td.on_hold != 0u16 {
+                let l = thocky_core.lookup_by_qmk_code(td.on_hold)
+                Option<thocky_core.GestureAction>.Some(thocky_core.GestureAction.new(l.label, td.on_hold, move l.steps))
+            } else {
+                Option<thocky_core.GestureAction>.None
+            }
+            let tap_hold = if td.on_tap_hold != 0u16 {
+                let l = thocky_core.lookup_by_qmk_code(td.on_tap_hold)
+                Option<thocky_core.GestureAction>.Some(thocky_core.GestureAction.new(l.label, td.on_tap_hold, move l.steps))
+            } else {
+                Option<thocky_core.GestureAction>.None
+            }
+            return thocky_core.KeyEntry {
+                app_mode: .None
+                label: move lbl
+                tap: thocky_core.GestureAction.new(tap_l.label, td.on_tap, move tap_l.steps)
+                double_tap: move double_tap
+                hold: move hold
+                tap_hold: move tap_hold
+                term_ms: thocky_core.TappingTermMs.from_vial_wire(td.tapping_term_ms)
+                td_slot: .Some(slot)
+            }
+        }
+    }
+    if thocky_core.decode_mod_or_layer_tap(kc) is .Some((tap_kc, hold_kc)) {
+        let tl = thocky_core.lookup_by_qmk_code(tap_kc)
+        let hl = thocky_core.lookup_by_qmk_code(hold_kc)
+        return thocky_core.KeyEntry {
+            app_mode: .None
+            label: tl.label.clone()
+            tap: thocky_core.GestureAction.new(tl.label, tap_kc, move tl.steps)
+            double_tap: .None
+            hold: .Some(thocky_core.GestureAction.new(hl.label, hold_kc, move hl.steps))
+            tap_hold: .None
+            term_ms: thocky_core.TappingTermMs.default()
+            td_slot: .None
+        }
+    }
+    let info = thocky_core.lookup_by_qmk_code(kc)
+    thocky_core.KeyEntry.simple(info.label, kc, move info.steps)
+}
+
+pub fn AppState.load_via_dump(mut s: AppState, move dump: thocky_core.ViaStateDump) {
+    let layout = s.workspace.layout()
+    let m_cols = layout.matrix_cols
+    let row_off = layout.key_row_offset
+    let basic_only = s.connection.basic_via_only()
+
+    s.pending_binding = .None
+    s.undo_stack = []
+    s.redo_stack = []
+    if !s.supports_gesture(s.active_gesture) {
+        s.active_gesture = .Tap
+    }
+
+    let new_layers: Vec<thocky_core.Layer> = []
+    let l: u64 = 0
+    while l < dump.layers.len() {
+        let flat = dump.layers[l]
+        let has_existing = l < s.workspace.layers.len()
+        let legacy_via = has_existing && s.workspace.layers[l].id.starts_with("via-layer-")
+        let keys: Vec<thocky_core.KeyEntry> = []
+        let i: u64 = 0
+        while i < layout.rows * layout.cols {
+            let r = i / layout.cols + row_off
+            let c = i % layout.cols
+            let idx = r * m_cols + c
+            let kc = if idx < flat.len() { flat[idx] } else { 0u16 }
+            let prev: Option<thocky_core.KeyEntry> = if has_existing && i < s.workspace.layers[l].keys.len() {
+                .Some(s.workspace.layers[l].keys[i].clone())
+            } else {
+                .None
+            }
+            keys.push(merge_via_entry(kc, move prev, legacy_via, basic_only, dump.tap_dances))
+            i += 1
+        }
+        let press_kc = match layout.encoder_press_matrix {
+            .Some((er, ec)) => {
+                let idx = er * m_cols + ec
+                if idx < flat.len() { flat[idx] } else { 0x00A8u16 }
+            }
+            .None => 0x00A8u16
+        }
+        let prev_press: Option<thocky_core.KeyEntry> = if has_existing {
+            .Some(s.workspace.layers[l].encoder.press.clone())
+        } else {
+            .None
+        }
+        let enc_press = merge_via_entry(press_kc, move prev_press, legacy_via, basic_only, dump.tap_dances)
+        let (cw_kc, ccw_kc) = if l < dump.encoders.len() { dump.encoders[l] } else { (0x00A9u16, 0x00AAu16) }
+        let lname = if has_existing { s.workspace.layers[l].name.clone() } else { "Layer $l" }
+        new_layers.push(thocky_core.Layer {
+            id: "via-layer-$l"
+            filename: "layer_$l"
+            name: move lname
+            keys: move keys
+            encoder: thocky_core.EncoderBindings {
+                cw: decode_via_entry(cw_kc, dump.tap_dances)
+                ccw: decode_via_entry(ccw_kc, dump.tap_dances)
+                press: move enc_press
+            }
+        })
+        l += 1
+    }
+
+    if !new_layers.is_empty() {
+        s.workspace.layers = move new_layers
+        if s.workspace.active_layer_idx >= s.workspace.layers.len() {
+            s.workspace.active_layer_idx = s.workspace.layers.len() - 1
+        }
+    }
+
+    // Preserve local friendly macro names across board re-reads
+    let prev_names: Vec<str> = []
+    for m in s.workspace.via_macros {
+        prev_names.push(m.name.clone())
+    }
+
+    s.macro_bank_read = match dump.macro_buf {
+        .Some(buf) => !buf.is_empty()
+        .None => false
+    }
+    if dump.macro_buf is .Some(buf) {
+        if dump.macro_count > 0 {
+            let count = if dump.macro_count > 16 { dump.macro_count } else { 16 }
+            let decoded = thocky_core.decode_via_macros(buf, count)
+            if s.connection is .Via { info } {
+                let subset: Vec<thocky_core.ViaMacroSlot> = []
+                let si: u64 = 0
+                while si < dump.macro_count && si < decoded.len() {
+                    subset.push(decoded[si].clone())
+                    si += 1
+                }
+                let orig = thocky_core.encode_via_macros(subset, info.supports_ext_macros())
+                let matches_prefix = buf.len() >= orig.len()
+                if matches_prefix {
+                    let bi: u64 = 0
+                    while bi < orig.len() {
+                        if buf[bi] != orig[bi] {
+                            matches_prefix = false
+                            break
+                        }
+                        bi += 1
+                    }
+                }
+                if !matches_prefix {
+                    s.macro_bank_read = false
+                }
+            }
+            let merged_macros: Vec<thocky_core.ViaMacroSlot> = []
+            let mi: u64 = 0
+            while mi < decoded.len() {
+                let m = decoded[mi].clone()
+                if mi < prev_names.len() {
+                    m.name = prev_names[mi].clone()
+                }
+                merged_macros.push(move m)
+                mi += 1
+            }
+            while merged_macros.len() < 16 {
+                let id = merged_macros.len()
+                let nm = if id < prev_names.len() { prev_names[id].clone() } else { "" }
+                merged_macros.push(thocky_core.ViaMacroSlot { id, name: move nm, steps: [] })
+            }
+            s.workspace.via_macros = move merged_macros
+        }
+    }
+    s.sync_label_edit()
+    s.sync_host_gestures()
+}
+
+priv fn merge_via_entry(
+    kc: u16,
+    move previous: Option<thocky_core.KeyEntry>,
+    legacy_via: bool,
+    basic_only: bool,
+    tap_dances: Vec<thocky_core.VialTapDanceEntry>,
+) -> thocky_core.KeyEntry {
+    if kc == 0u16 && legacy_via && basic_only {
+        if previous is .Some(prev) {
+            if prev.app_mode.is_none() && prev.td_slot.is_none() && thocky_core.needs_host_gestures_on_plain_via(prev) {
+                let restored = prev.clone()
+                restored.app_mode = .Some(.AppOnly)
+                return restored
+            }
+        }
+    }
+    if legacy_via {
+        if previous is .Some(prev) {
+            if prev.app_mode.is_some() && thocky_core.onboard_keycode(prev) == kc {
+                return prev
+            }
+        }
+    }
+    decode_via_entry(kc, tap_dances)
+}
+
+// ── Key Capture (`ui.KeyIn` + `ui.Mods` -> `GestureAction` / Macro / App Shortcuts) ──
+
+pub fn ui_key_to_cp(key: ui.KeyIn) -> Option<(str, str, u16)> {
+    match key {
+        .Char { ch } => {
+            if ch == 32u32 {
+                return .Some(("SPACE", "Space", 0x002Cu16))
+            }
+            if ch >= 33u32 && ch <= 126u32 {
+                let b = ch.to_u8()
+                let base_b = match b {
+                    '!' => '1'
+                    '@' => '2'
+                    '#' => '3'
+                    '$' => '4'
+                    '%' => '5'
+                    '^' => '6'
+                    '&' => '7'
+                    '*' => '8'
+                    '(' => '9'
+                    ')' => '0'
+                    '_' => '-'
+                    '+' => '='
+                    '{' => '['
+                    '}' => ']'
+                    '|' => '\\'
+                    ':' => ';'
+                    '"' => '\''
+                    '~' => '`'
+                    '<' => ','
+                    '>' => '.'
+                    '?' => '/'
+                    _ => if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+                }
+                let bs = std.bytes.Bytes.with_capacity(1)
+                bs.push_byte(base_b)
+                let up_str = std.text.from_utf8_lossy(bs.view_of())
+                let ex_bs = std.bytes.Bytes.with_capacity(1)
+                ex_bs.push_byte(b)
+                let exact_str = std.text.from_utf8_lossy(ex_bs.view_of())
+                for def in move thocky_core.basic_keys() {
+                    if def.label == up_str || def.label == exact_str {
+                        if def.action is .CpKey { cp } {
+                            return .Some((cp.clone(), def.label.clone(), def.code))
+                        }
+                    }
+                }
+            }
+            .None
+        }
+        .F { n } => {
+            let lbl = "F$n"
+            for def in move thocky_core.basic_keys() {
+                if def.label == lbl {
+                    if def.action is .CpKey { cp } {
+                        return .Some((cp.clone(), def.label.clone(), def.code))
+                    }
+                }
+            }
+            .None
+        }
+        .Enter => .Some(("ENTER", "Enter", 0x0028u16))
+        .Escape => .Some(("ESCAPE", "Esc", 0x0029u16))
+        .Backspace => .Some(("BACKSPACE", "Bksp", 0x002Au16))
+        .Tab => .Some(("TAB", "Tab", 0x002Bu16))
+        .Space => .Some(("SPACE", "Space", 0x002Cu16))
+        .Insert => .Some(("INSERT", "Ins", 0x0049u16))
+        .Delete => .Some(("DELETE", "Del", 0x004Cu16))
+        .Home => .Some(("HOME", "Home", 0x004Au16))
+        .End => .Some(("END", "End", 0x004Du16))
+        .PageUp => .Some(("PAGE_UP", "PgUp", 0x004Bu16))
+        .PageDown => .Some(("PAGE_DOWN", "PgDn", 0x004Eu16))
+        .Left => .Some(("LEFT_ARROW", "←", 0x0050u16))
+        .Right => .Some(("RIGHT_ARROW", "→", 0x004Fu16))
+        .Up => .Some(("UP_ARROW", "↑", 0x0052u16))
+        .Down => .Some(("DOWN_ARROW", "↓", 0x0051u16))
+        .Hotkey { .. } => .None
+    }
+}
+
+pub fn ui_key_with_mods_to_action(key: ui.KeyIn, mods: ui.Mods) -> Option<thocky_core.GestureAction> {
+    let .Some((cp, base_label, base_qmk)) = ui_key_to_cp(key) else { return .None }
+    let mod_bits: u16 = 0u16
+    let steps: Vec<thocky_core.MacroStep> = []
+    let parts: Vec<str> = []
+    if mods.ctrl {
+        mod_bits = mod_bits | 0x01u16
+        steps.push(.Key { code: "CONTROL" })
+        parts.push("Ctrl")
+    }
+    if mods.shift {
+        mod_bits = mod_bits | 0x02u16
+        steps.push(.Key { code: "SHIFT" })
+        parts.push("Shift")
+    }
+    if mods.opt {
+        mod_bits = mod_bits | 0x04u16
+        steps.push(.Key { code: "ALT" })
+        parts.push("Alt")
+    }
+    if mods.cmd {
+        mod_bits = mod_bits | 0x08u16
+        steps.push(.Key { code: "GUI" })
+        parts.push(if std.os.windows() { "Win" } else { "Super" })
+    }
+    steps.push(.Key { code: cp.clone() })
+    let qmk_code = (mod_bits << 8) | base_qmk
+    let label = if parts.is_empty() {
+        base_label
+    } else {
+        let friendly: Option<str> = .None
+        for sc in move thocky_core.shortcut_keys() {
+            if sc.code == qmk_code {
+                friendly = .Some(sc.label.clone())
+                break
+            }
+        }
+        friendly ?? "${std.text.join(parts, "+")}+$base_label"
+    }
+    .Some(thocky_core.GestureAction.new(label, qmk_code, move steps))
+}
+
+pub fn AppState.handle_captured_key(mut s: AppState, key: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cmds<Msg>) {
+    let bare_esc = (key is .Escape) && !mods.ctrl && !mods.shift && !mods.opt && !mods.cmd
+    if s.recording_key {
+        if bare_esc {
+            s.recording_key = false
+            return
+        }
+        if ui_key_with_mods_to_action(key, mods) is .Some(action) {
+            s.recording_key = false
+            let lbl = action.label.clone()
+            let gesture = s.active_gesture.label()
+            s.apply_action_to_active_gesture(move action)
+            if s.pending_binding.is_none() && s.workspace.dock_auto_hide && s.dock_open {
+                s.dock_open = false
+            }
+            if !s.connection.is_via_or_vial() {
+                s.push_toast_timed("Bound $gesture → $lbl", .Success, mut cmds)
+            }
+        }
+        return
+    }
+    if s.recording_macro {
+        if bare_esc {
+            s.recording_macro = false
+            return
+        }
+        if ui_key_to_cp(key) is .Some((cp, _, _)) {
+            let mods_held: Vec<str> = []
+            if mods.ctrl { mods_held.push("LEFT_CONTROL") }
+            if mods.shift { mods_held.push("LEFT_SHIFT") }
+            if mods.opt { mods_held.push("LEFT_ALT") }
+            if mods.cmd { mods_held.push("GUI") }
+            for m in mods_held { s.push_macro_step(.Key { code: m.clone() }) }
+            s.push_macro_step(.Tap { code: cp.clone() })
+            let i = mods_held.len()
+            while i > 0 {
+                i -= 1
+                s.push_macro_step(.Release { code: mods_held[i].clone() })
+            }
+        }
+        return
+    }
+    if bare_esc {
+        if s.swap_source.is_some() {
+            s.swap_source = .None
+        } else if s.pending_binding.is_some() {
+            s.pending_binding = .None
+        } else if s.devices_modal_open {
+            s.devices_modal_open = false
+        } else if s.settings_open {
+            s.settings_open = false
+        } else if s.open_popup.is_some() {
+            s.open_popup = .None
+        } else if s.renaming_key {
+            s.renaming_key = false
+        } else if s.renaming_layer {
+            s.renaming_layer = false
+        }
+        return
+    }
+
+    // In-app keyboard shortcuts (when no modal/text rename is active)
+    if s.pending_binding.is_none() && !s.devices_modal_open && !s.settings_open && !s.renaming_key && !s.renaming_layer {
+        if key is .Char { ch } {
+            if (mods.ctrl || mods.cmd) && !mods.opt {
+                if (ch == 'z' || ch == 'Z') && !mods.shift {
+                    s.undo_last_binding()
+                    return
+                }
+                if ((ch == 'z' || ch == 'Z') && mods.shift) || ch == 'y' || ch == 'Y' {
+                    s.redo_last_binding()
+                    return
+                }
+            } else if !mods.ctrl && !mods.cmd && !mods.opt && !mods.shift && ch == '/' {
+                s.dock_open = true
+                return
+            }
+        }
+    }
+}
+
+// ── Headless Scenes ─────────────────────────────────────────────────────
+
+pub fn AppState.apply_scene(mut s: AppState, name: str) {
+    if name == "app-gesture" {
+        s.connection = .Via {
+            info: thocky_core.ViaProbeInfo {
+                path: "/dev/hidraw4"
+                product_name: "MacroPad"
+                protocol_version: 12u16
+                layer_count: 4
+                macro_count: 16
+                macro_buffer_size: 256
+                vial_protocol: .None
+                tap_dance_count: 0u8
+            }
+        }
+        s.select_target(.Key { index: 0 })
+        s.select_gesture(.DoubleTap)
+        s.apply_action_to_active_gesture(thocky_core.GestureAction.new("Copy", 0x0106u16, []))
+    } else if name == "picker" {
+        s.dock_open = true
+    } else if name == "picker-keyboard" {
+        s.dock_tab = .Keyboard
+        s.dock_open = true
+    } else if name == "picker-media" {
+        s.dock_tab = .Media
+        s.dock_open = true
+    } else if name == "picker-more" {
+        s.dock_tab = .PadMacros
+        s.dock_open = true
+    } else if name == "dock-hidden" {
+        s.workspace.dock_auto_hide = true
+        s.dock_open = false
+        s.select_target(.Key { index: 3 })
+    } else if name == "pad" {
+        s.workspace.single_button_mode = false
+    } else if name == "default" {
+        s.select_target(.Key { index: 3 })
+    } else if name == "gestures" {
+        s.select_target(.Key { index: 3 })
+        s.show_extra_gestures = true
+        s.select_gesture(.DoubleTap)
+    } else if name == "settings" {
+        s.settings_open = true
+        s.system_health.uinput_accessible = true
+    } else if name == "macro-edit" {
+        s.select_target(.Key { index: 4 })
+        s.select_gesture(.DoubleTap)
+        s.action_mode = .Macro
+        s.active_macro_slot = 1
+        s.sync_label_edit()
+    } else if name == "recording" {
+        s.select_target(.Key { index: 3 })
+        s.recording_key = true
+    } else if name == "vial-connected" {
+        s.connection = .Via {
+            info: thocky_core.ViaProbeInfo {
+                path: "/dev/hidraw4"
+                product_name: "Adafruit MacroPad RP2040"
+                vid: 0x239Au16
+                pid: 0x0108u16
+                protocol_version: 12u16
+                layer_count: 4
+                macro_count: 16
+                macro_buffer_size: 256
+                vial_protocol: .Some(6u32)
+                tap_dance_count: 16u8
+            }
+        }
+        let _ = s.pressed_keys.insert(3)
+        s.select_target(.Key { index: 3 })
+        s.rx_flash_text = .Some("Pressed: Key 4")
+    } else if name == "udev-locked" {
+        s.last_scan.via_hid_devices.push(thocky_core.ViaHidDevice {
+            path: "/dev/hidraw4"
+            name: "Adafruit MacroPad RP2040"
+            vid: 0x239Au16
+            pid: 0x0108u16
+            vendor: "Adafruit"
+            is_via_raw_hid: true
+            accessible: false
+        })
+        s.last_scan.evdev_devices.push(thocky_core.EvdevDeviceInfo {
+            by_id_path: "/dev/input/by-id/usb-Adafruit_Macropad-event-kbd"
+            path: "/dev/input/event14"
+            name: "usb-Adafruit_Macropad-event-kbd"
+            readable: true
+        })
+    } else if name == "devices" {
+        s.devices_modal_open = true
+        s.system_health.uinput_accessible = true
+        s.last_scan.via_hid_devices.push(thocky_core.ViaHidDevice {
+            path: "/dev/hidraw4"
+            name: "Adafruit MacroPad RP2040"
+            vid: 0x239Au16
+            pid: 0x0108u16
+            vendor: "Adafruit"
+            is_via_raw_hid: true
+            accessible: true
+        })
+    }
+}
+
+/// Flush pending hardware commands and tick `HardwareController`.
+pub fn AppState.pump_hardware(
+    mut s: AppState,
+    now_ms_val: u64,
+    mut cmds: ui.Cmds<Msg>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, thocky_core.PlatformNative } {
+    // Update live press elapsed time for the real-time Hold Rhythm Bar
+    s.press_elapsed_ms = match s.press_started_ms {
+        .Some(t0) if now_ms_val >= t0 => now_ms_val - t0
+        _ => 0
+    }
+    // Auto-recheck permissions on Linux when /dev/uinput or hidraw is locked so banner auto-dismisses with 0 clicks
+    let has_locked = for d in s.last_scan.via_hid_devices {
+        if d.is_via_raw_hid && !d.accessible { break true }
+    } else {
+        false
+    }
+    if !std.os.windows() && (has_locked || !s.system_health.uinput_accessible) && s.health_gate.is_due(now_ms_val) {
+        s.health_gate.mark_attempt(now_ms_val)
+        let prev_uinput = s.system_health.uinput_accessible
+        s.system_health = thocky_core.probe_system_health(s.config)
+        if !prev_uinput && s.system_health.uinput_accessible {
+            s.push_toast_timed("✓ Built-in /dev/uinput unlocked & ready!", .Success, mut cmds)
+        }
+    }
+
+    let hw_opt = std.mem.take(mut s.hw)
+    if hw_opt is .Some(ctrl) {
+        let queued = std.mem.take(mut s.pending_hw_cmds)
+        let events: Vec<thocky_core.HardwareEvent> = []
+        for cmd in move queued {
+            ctrl.handle_command(move cmd, mut events)
+        }
+        ctrl.tick(now_ms_val, mut events)
+        s.hw = .Some(move ctrl)
+        for ev in move events {
+            s.apply_hardware_event_at(move ev, now_ms_val, mut cmds)
+        }
+    }
+}
+
+/// Pure state transition function (no host effects; returns `true` when workspace should be persisted).
+pub fn update_ui(
+    mut s: AppState,
+    move msg: Msg,
+    mut cmds: ui.Cmds<Msg>,
+) -> bool {
+    match move msg {
+        .Noop | .Tick | .ExportProfile | .ImportProfile | .InstallSystemdDaemon | .UnlockUdevPkexec | .CopyDebugReport | .SaveLegendSvg | .ToggleAutostart | .CheckForUpdates | .InstallUpdate => false
+        .WindowResized { w, h } => {
+            s.window_w = w
+            s.window_h = h
+            false
+        }
+        .TogglePopup { id } => {
+            s.open_popup = if s.open_popup == .Some(id) { .None } else { .Some(id) }
+            false
+        }
+        .ClosePopup => {
+            s.open_popup = .None
+            false
+        }
+        .SelectLayer { idx } => {
+            s.open_popup = .None
+            s.select_layer(idx)
+            true
+        }
+        .AddLayer => {
+            s.add_layer()
+            true
+        }
+        .DuplicateLayer => {
+            s.duplicate_active_layer()
+            true
+        }
+        .MoveLayer { delta } => {
+            s.move_active_layer(delta)
+            true
+        }
+        .ToggleRenameLayer => {
+            s.renaming_layer = !s.renaming_layer
+            false
+        }
+        .SetLayerName { text } => {
+            s.rename_active_layer(text)
+            true
+        }
+        .SetLayout { idx } => {
+            s.open_popup = .None
+            let all = thocky_core.hardware_layouts()
+            if idx < all.len() {
+                s.set_layout(all[idx].id)
+                return true
+            }
+            false
+        }
+        .ToggleSingleMode => {
+            s.toggle_single_button_mode()
+            true
+        }
+        .StartButtonDetect => {
+            s.awaiting_button_detect = true
+            s.push_toast_timed("Press your physical RP2040 button now…", .Info, mut cmds)
+            false
+        }
+        .SelectTarget { target } => {
+            s.select_target(target)
+            true
+        }
+        .CopySelectedKey => {
+            s.copy_selected_key()
+            false
+        }
+        .PasteSelectedKey => {
+            s.paste_selected_key()
+            true
+        }
+        .ToggleSwapKey => {
+            if s.swap_source.is_some() {
+                s.swap_source = .None
+            } else {
+                s.swap_source = .Some((s.workspace.active_layer_idx, s.workspace.selected_target))
+                s.push_toast_timed("Click another key on the pad to swap with it (Esc to cancel).", .Info, mut cmds)
+            }
+            false
+        }
+        .SelectGesture { kind } => {
+            s.select_gesture(kind)
+            false
+        }
+        .ExpandGestures => {
+            s.show_extra_gestures = true
+            s.select_gesture(.DoubleTap)
+            false
+        }
+        .ToggleRecordKey => {
+            s.recording_key = !s.recording_key
+            s.recording_macro = false
+            false
+        }
+        .ToggleRecordMacro => {
+            s.recording_macro = !s.recording_macro
+            s.recording_key = false
+            false
+        }
+        .TestActiveAction => {
+            let entry = s.workspace.selected_entry_cloned()
+            match entry.gesture_cloned(s.active_gesture) {
+                .Some(act) => {
+                    s.queue_hw(thocky_core.HwCommand.TestAction {
+                        action: move act
+                        macros: s.workspace.via_macros.clone()
+                    })
+                }
+                .None => {
+                    s.push_toast_timed("Assign an action first before testing.", .Warning, mut cmds)
+                }
+            }
+            false
+        }
+        .SetActionMode { mode } => {
+            s.action_mode = mode
+            s.recording_key = false
+            s.recording_macro = false
+            s.sync_label_edit()
+            false
+        }
+        .ToggleRenameKey => {
+            s.renaming_key = !s.renaming_key
+            false
+        }
+        .SetLabelText { text } => {
+            s.label_text = text.clone()
+            let cur = s.workspace.selected_entry_cloned()
+            cur.label = move text
+            s.workspace.set_selected_entry(move cur)
+            true
+        }
+        .ClearActiveGesture => {
+            s.clear_active_gesture()
+            let id = s.next_toast_id
+            s.next_toast_id += 1
+            s.toasts.push(ToastItem { id, message: "Cleared ${s.active_gesture.label()}", kind: .Info, show_undo: true })
+            cmds.after(std.time.millis(4000), Msg.DismissToast { id })
+            true
+        }
+        .ClearEntireKey => {
+            s.clear_entire_key()
+            let id = s.next_toast_id
+            s.next_toast_id += 1
+            s.toasts.push(ToastItem { id, message: "Cleared key", kind: .Info, show_undo: true })
+            cmds.after(std.time.millis(4000), Msg.DismissToast { id })
+            true
+        }
+        .UndoBinding => {
+            s.undo_last_binding()
+            true
+        }
+        .RedoBinding => {
+            s.redo_last_binding()
+            true
+        }
+        .AdjustTermMs { delta } => {
+            s.adjust_term_ms(delta)
+            true
+        }
+        .MatchLastPress => {
+            if s.last_hold_ms is .Some(ms) {
+                let target_ms = ((ms + 40 + 12) / 25) * 25
+                let clamped = thocky_core.TappingTermMs.clamped(target_ms.to_u16())
+                let cur = s.workspace.selected_entry_cloned()
+                cur.term_ms = clamped
+                s.workspace.set_selected_entry(move cur)
+                s.push_selected_target_to_hw()
+                s.push_toast_timed("✓ Calibrated tap speed to ${clamped.as_u16()} ms", .Success, mut cmds)
+                return true
+            }
+            false
+        }
+        .OpenPacks => {
+            s.packs_modal_open = true
+            s.settings_open = false
+            s.devices_modal_open = false
+            false
+        }
+        .ClosePacks => {
+            s.packs_modal_open = false
+            false
+        }
+        .ApplyStarterPack { pack_id } => {
+            s.packs_modal_open = false
+            if thocky_core.apply_starter_pack(mut s.workspace, pack_id) is .Some(title) {
+                s.sync_label_edit()
+                s.sync_host_gestures()
+                s.push_toast_timed("✦ Applied starter pack: $title", .Success, mut cmds)
+                return true
+            }
+            false
+        }
+        .AddLayerReturn { layer_idx } => {
+            s.layer_trap = .None
+            if thocky_core.add_layer_return_key(mut s.workspace, layer_idx) is .Some(ki) {
+                if s.connection.is_via_or_vial() {
+                    s.queue_hw(thocky_core.HwCommand.WriteKeycode {
+                        layer_idx
+                        target: .Key { index: ki }
+                        keycode: 0x5200u16
+                        layout_id: s.workspace.layout_id.clone()
+                        summary: "Layer 0"
+                    })
+                }
+                s.push_toast_timed("✓ Added 'Back to Layer 0' on Layer $layer_idx Key ${ki + 1}", .Success, mut cmds)
+                return true
+            }
+            false
+        }
+        .DismissLayerTrap => {
+            s.layer_trap = .None
+            false
+        }
+        .OpenAppGestureChange => {
+            s.pending_binding = .Some(s.workspace.selected_entry_cloned())
+            false
+        }
+        .ChooseAppMode { mode } => {
+            s.choose_app_mode(mode)
+            if s.workspace.dock_auto_hide && s.dock_open {
+                s.dock_open = false
+            }
+            true
+        }
+        .CancelPendingBinding => {
+            s.pending_binding = .None
+            false
+        }
+        .ToggleMacroSlots => {
+            s.show_macro_slots = !s.show_macro_slots
+            false
+        }
+        .SelectMacroSlot { slot } => {
+            s.active_macro_slot = slot
+            s.sync_label_edit()
+            false
+        }
+        .SetMacroSlotName { text } => {
+            s.set_active_macro_slot_name(text)
+            true
+        }
+        .BindMacroSlot { slot } => {
+            s.bind_macro_slot_to_active_gesture(slot)
+            true
+        }
+        .WriteViaMacros => {
+            s.write_via_macros_to_board()
+            false
+        }
+        .MoveMacroStep { idx, delta } => {
+            s.move_macro_step(idx, delta)
+            true
+        }
+        .RemoveMacroStep { idx } => {
+            s.remove_macro_step(idx)
+            true
+        }
+        .SelectMacroKey { idx } => {
+            s.open_popup = .None
+            s.macro_key_idx = idx
+            false
+        }
+        .AddMacroTap => {
+            let keys = thocky_core.basic_keys()
+            if s.macro_key_idx < keys.len() {
+                if keys[s.macro_key_idx].action is .CpKey { cp } {
+                    s.push_macro_step(.Tap { code: cp.clone() })
+                    return true
+                }
+            }
+            false
+        }
+        .AddMacroDown => {
+            let keys = thocky_core.basic_keys()
+            if s.macro_key_idx < keys.len() {
+                if keys[s.macro_key_idx].action is .CpKey { cp } {
+                    s.push_macro_step(.Key { code: cp.clone() })
+                    return true
+                }
+            }
+            false
+        }
+        .AddMacroUp => {
+            let keys = thocky_core.basic_keys()
+            if s.macro_key_idx < keys.len() {
+                if keys[s.macro_key_idx].action is .CpKey { cp } {
+                    s.push_macro_step(.Release { code: cp.clone() })
+                    return true
+                }
+            }
+            false
+        }
+        .SetMacroText { text } => {
+            s.macro_text = move text
+            false
+        }
+        .AddMacroText => {
+            if !s.macro_text.is_empty() {
+                let val = s.macro_text.replace("\\n", "\n").replace("\\t", "\t")
+                s.push_macro_step(.Text { value: move val })
+                s.macro_text = ""
+                return true
+            }
+            false
+        }
+        .SetMacroDelay { text } => {
+            s.macro_delay = move text
+            false
+        }
+        .AddMacroDelay => {
+            let raw = try { std.num.parse_u32(s.macro_delay.trim())? } catch {
+                std.Malformed { .. } => 150u32
+                std.Overflow { .. } => 150u32
+            }
+            let ms = if raw < 10u32 { 10u32 } else if raw > 10_000u32 { 10_000u32 } else { raw }
+            s.push_macro_step(.Delay { ms })
+            true
+        }
+        .AddMacroPresetEnter => {
+            s.push_macro_step(.Tap { code: "ENTER" })
+            true
+        }
+        .AddMacroPresetDelay50 => {
+            s.push_macro_step(.Delay { ms: 50u32 })
+            true
+        }
+        .SelectDockTab { tab } => {
+            s.dock_tab = tab
+            s.keyboard_extra = false
+            s.picker_search = ""
+            false
+        }
+        .OpenDock => {
+            s.dock_open = true
+            false
+        }
+        .CloseDock => {
+            s.dock_open = false
+            false
+        }
+        .ToggleDockAutoHide => {
+            s.workspace.dock_auto_hide = !s.workspace.dock_auto_hide
+            s.dock_open = !s.workspace.dock_auto_hide
+            true
+        }
+        .ToggleKeyboardExtra => {
+            s.keyboard_extra = !s.keyboard_extra
+            false
+        }
+        .SelectShortcutGroup { group } => {
+            s.shortcut_group = group
+            false
+        }
+        .SetPickerSearch { text } => {
+            s.picker_search = move text
+            false
+        }
+        .PickKeyCode { code } => {
+            if thocky_core.find_key_def_by_code(code) is .Some(def) {
+                s.apply_key_def(def)
+                if s.pending_binding.is_none() && s.workspace.dock_auto_hide && s.dock_open {
+                    s.dock_open = false
+                }
+                return true
+            }
+            false
+        }
+        .OpenSettings => {
+            s.settings_open = true
+            s.devices_modal_open = false
+            s.queue_hw(thocky_core.HwCommand.ProbeSystemHealth)
+            false
+        }
+        .CloseSettings => {
+            s.settings_open = false
+            false
+        }
+        .ToggleAdvancedLabels => {
+            s.workspace.show_advanced_labels = !s.workspace.show_advanced_labels
+            true
+        }
+        .SetProfilePath { text } => {
+            s.profile_path_text = move text
+            false
+        }
+        .OpenDevices => {
+            s.settings_open = false
+            s.devices_modal_open = true
+            s.queue_hw(thocky_core.HwCommand.ScanOnly)
+            false
+        }
+        .CloseDevices => {
+            s.devices_modal_open = false
+            false
+        }
+        .RescanDevices => {
+            s.queue_hw(thocky_core.HwCommand.ScanOnly)
+            false
+        }
+        .DisconnectDevice => {
+            s.queue_hw(thocky_core.HwCommand.Disconnect)
+            false
+        }
+        .PrimarySyncAction => {
+            s.settings_open = false
+            s.primary_sync_action()
+            false
+        }
+        .ConnectVia { path, name, vid, pid } => {
+            let lid = thocky_core.suggest_layout_for_device(vid, pid, name) ?? s.workspace.layout_id.clone()
+            s.queue_hw(thocky_core.HwCommand.ConnectVia {
+                path: move path
+                name: move name
+                vid
+                pid
+                layout_id: move lid
+            })
+            false
+        }
+        .CopyUdevCmd => {
+            let cmd = if s.udev_script_path.is_empty() {
+                "sudo thocky --install-udev"
+            } else {
+                "sudo ${s.udev_script_path}"
+            }
+            s.pending_clipboard = .Some(move cmd)
+            s.push_toast_timed("Copied command. Run it, then click Retry.", .Success, mut cmds)
+            false
+        }
+        .RetryUdev => {
+            s.queue_hw(thocky_core.HwCommand.ProbeSystemHealth)
+            s.queue_hw(thocky_core.HwCommand.ScanAndAutoConnect { notify_if_locked: true })
+            false
+        }
+        .DismissToast { id } => {
+            let kept: Vec<ToastItem> = []
+            for t in s.toasts {
+                if t.id != id {
+                    kept.push(t.clone())
+                }
+            }
+            s.toasts = move kept
+            false
+        }
+        .ClearRxFlash { seq } => {
+            if s.rx_flash_seq == seq {
+                s.rx_flash_text = .None
+            }
+            false
+        }
+        .CapturedKey { key, mods } => {
+            s.handle_captured_key(key, mods, mut cmds)
+            true
+        }
+    }
+}
+
+/// Central Elm-style message update function for `pkg/ui` (UI transitions + persistence + host helpers + hardware tick).
+pub fn update(
+    mut s: AppState,
+    move msg: Msg,
+    mut cmds: ui.Cmds<Msg>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, thocky_core.PlatformNative } {
+    if msg is .Tick {
+        s.pump_hardware(thocky_core.now_ms(), mut cmds)
+        if !s.startup_update_checked && s.hw.is_some() && s.config.check_updates {
+            s.startup_tick_count += 1
+            if s.startup_tick_count == 12 {
+                s.startup_update_checked = true
+                match thocky_core.check_for_update(thocky_core.APP_VERSION) {
+                    .Available { release } => {
+                        let tag = release.tag_name.clone()
+                        s.update_status_text = "Update available: $tag"
+                        s.available_update = .Some(move release)
+                        s.logger.log("update available: $tag")
+                    }
+                    .UpToDate { current } => {
+                        s.update_status_text = "Up to date (v$current)"
+                    }
+                    .Failed { .. } => {}
+                }
+            }
+        }
+        return
+    }
+    if msg is .CheckForUpdates {
+        s.startup_update_checked = true
+        match thocky_core.check_for_update(thocky_core.APP_VERSION) {
+            .Available { release } => {
+                let tag = release.tag_name.clone()
+                s.update_status_text = "Update available: $tag"
+                s.available_update = .Some(move release)
+                s.push_toast_timed("Update $tag is ready — click ↓ in the top bar to install.", .Info, mut cmds)
+            }
+            .UpToDate { current } => {
+                s.available_update = .None
+                s.update_status_text = "Up to date (v$current)"
+                s.push_toast_timed("✓ Thocky v$current is up to date.", .Success, mut cmds)
+            }
+            .Failed { reason } => {
+                s.update_status_text = "Check failed"
+                s.push_toast_timed("Update check: $reason", .Warning, mut cmds)
+            }
+        }
+        return
+    }
+    if msg is .InstallUpdate {
+        if s.update_in_progress {
+            return
+        }
+        let .Some(rel) = s.available_update else {
+            s.push_toast_timed("No update queued — click Check updates first.", .Info, mut cmds)
+            return
+        }
+        s.update_in_progress = true
+        s.update_status_text = "Downloading ${rel.tag_name}…"
+        let res = thocky_core.download_and_apply_update(rel.clone(), s.config.cache_dir, true)
+        s.update_in_progress = false
+        match move res {
+            .Ok(ok_msg) => {
+                s.update_status_text = ok_msg.clone()
+                s.logger.log("self-update succeeded: $ok_msg — relaunching")
+                s.should_exit_for_update = true
+            }
+            .Err(err_msg) => {
+                s.update_status_text = "Update failed"
+                s.push_toast_timed(err_msg, .Error, mut cmds)
+            }
+        }
+        return
+    }
+    if msg is .ExportProfile {
+        let p = s.profile_path_text.trim()
+        if p.is_empty() {
+            s.push_toast_timed("Enter a file path to export.", .Warning, mut cmds)
+            return
+        }
+        let err_opt = try {
+            s.workspace.save_to_path(p)?
+            Option<str>.None
+        } catch {
+            err => Option<str>.Some(err.describe())
+        }
+        match move err_opt {
+            .None => s.push_toast_timed("✓ Exported profile to $p", .Success, mut cmds)
+            .Some(e) => s.push_toast_timed("Export failed: $e", .Error, mut cmds)
+        }
+        return
+    }
+    if msg is .ImportProfile {
+        let p = s.profile_path_text.trim()
+        if p.is_empty() {
+            s.push_toast_timed("Enter a file path to import.", .Warning, mut cmds)
+            return
+        }
+        let res = try {
+            Result<thocky_core.WorkspaceState, thocky_core.WorkspaceError>.Ok(
+                thocky_core.WorkspaceState.load_from_path(p)?
+            )
+        } catch {
+            err => Result<thocky_core.WorkspaceState, thocky_core.WorkspaceError>.Err(move err)
+        }
+        match move res {
+            .Ok(ws) => {
+                s.workspace = move ws
+                s.undo_stack = []
+                s.redo_stack = []
+                s.sync_label_edit()
+                s.sync_host_gestures()
+                s.persist()
+                s.push_toast_timed("✓ Imported profile from $p", .Success, mut cmds)
+            }
+            .Err(err) => s.push_toast_timed("Import failed: ${err.describe()}", .Error, mut cmds)
+        }
+        return
+    }
+    if msg is .InstallSystemdDaemon {
+        let res = try {
+            Result<str, thocky_core.WorkspaceError>.Ok(
+                thocky_core.install_systemd_daemon_service(s.config)?
+            )
+        } catch {
+            err => Result<str, thocky_core.WorkspaceError>.Err(move err)
+        }
+        match move res {
+            .Ok(unit_path) => {
+                s.queue_hw(thocky_core.HwCommand.ProbeSystemHealth)
+                s.push_toast_timed("✓ Installed & enabled daemon ($unit_path)", .Success, mut cmds)
+            }
+            .Err(err) => s.push_toast_timed("Daemon install failed: ${err.describe()}", .Error, mut cmds)
+        }
+        return
+    }
+    if msg is .UnlockUdevPkexec {
+        match thocky_core.run_pkexec_udev_unlock(s.udev_script_path) {
+            .Ok(ok_msg) => {
+                s.push_toast_timed("✓ $ok_msg", .Success, mut cmds)
+                s.queue_hw(thocky_core.HwCommand.ProbeSystemHealth)
+                s.queue_hw(thocky_core.HwCommand.ScanAndAutoConnect { notify_if_locked: true })
+            }
+            .Err(err_msg) => s.push_toast_timed(err_msg, .Warning, mut cmds)
+        }
+        return
+    }
+    if msg is .CopyDebugReport {
+        s.pending_clipboard = .Some(s.build_debug_report())
+        s.push_toast_timed("✓ Copied debug report to clipboard.", .Success, mut cmds)
+        return
+    }
+    if msg is .SaveLegendSvg {
+        let svg = thocky_core.generate_legend_svg(s.workspace)
+        let path = thocky_core.default_user_output_path("thocky-legend.svg")
+        let err_opt = try {
+            std.sys.Fs.write(path, std.bytes.of_str(svg))?
+            Option<str>.None
+        } catch {
+            std.sys.IoError { kind, .. } => Option<str>.Some(kind.message())
+        }
+        match move err_opt {
+            .None => s.push_toast_timed("✓ Saved printable keycap legend to $path", .Success, mut cmds)
+            .Some(e) => s.push_toast_timed("Legend save failed: $e", .Error, mut cmds)
+        }
+        return
+    }
+    if msg is .ToggleAutostart {
+        let next = !s.system_health.autostart_enabled
+        let ok = thocky_core.set_autostart_enabled(next)
+        s.queue_hw(thocky_core.HwCommand.ProbeSystemHealth)
+        if ok {
+            s.push_toast_timed(
+                if next { "✓ Background gestures will start automatically on login." } else { "Login autostart turned off." },
+                .Success,
+                mut cmds,
+            )
+        }
+        return
+    }
+    if update_ui(mut s, move msg, mut cmds) {
+        s.persist()
+    }
+}

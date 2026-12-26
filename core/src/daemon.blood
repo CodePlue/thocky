@@ -1,0 +1,276 @@
+namespace thocky_core
+
+/// Check whether another Thocky GUI instance is currently running via its PID file.
+pub fn is_gui_running(pid_path: str) -> bool needs { std.sys.Fs, std.sys.Process, PlatformNative } {
+    let raw = try {
+        std.sys.Fs.read_text(pid_path)?
+    } catch {
+        std.sys.IoError { .. } => return false
+        std.Malformed { .. } => return false
+    }
+    let pid = try {
+        std.num.parse_u32(raw.trim())?
+    } catch {
+        std.Malformed { .. } => return false
+        std.Overflow { .. } => return false
+    }
+    if pid == std.sys.Process.pid() {
+        return false
+    }
+    PlatformNative.is_gui_pid_alive(pid) != 0
+}
+
+/// Write the GUI PID file on startup (creating parent directories if needed).
+pub fn write_gui_pid(pid_path: str) needs { std.sys.Fs, std.sys.Process } {
+    if native_path_parent(pid_path) is .Some(dir) {
+        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => {} }
+    }
+    let pid = std.sys.Process.pid()
+    let _ = try { std.sys.Fs.write(pid_path, std.bytes.of_str("$pid"))? } catch { std.sys.IoError { .. } => {} }
+}
+
+/// Remove the GUI PID file on shutdown.
+pub fn remove_gui_pid(pid_path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(pid_path)? } catch { std.sys.IoError { .. } => {} }
+}
+
+/// Headless background gesture daemon (`thocky --daemon`).
+/// Uses built-in native input (Linux `/dev/uinput` with `ydotool` fallback, or Windows `SendInput`).
+pub fn run_daemon(
+    config: AppConfig,
+    logger: DiagnosticLogger,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, PlatformNative } {
+    if PlatformNative.daemon_acquire_lock() == 0 {
+        return
+    }
+    defer PlatformNative.daemon_release_lock()
+    logger.init()
+    let backend = if std.os.windows() {
+        "built-in Win32 SendInput"
+    } else if is_uinput_accessible() {
+        "built-in /dev/uinput"
+    } else {
+        "ydotool fallback"
+    }
+    logger.log("[daemon] started background RP2040 gesture runner (input backend: $backend)")
+
+    let store: Option<FileWorkspaceStore> = match config.state_path {
+        .Some(p) => .Some(FileWorkspaceStore.new(p))
+        .None => .None
+    }
+    let executor = ActionExecutor.auto(match config.ydotool_socket {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    })
+    defer executor.close()
+
+    let active_via: Option<ViaClient> = .None
+    let engine = HostGestureEngine.new()
+    let layout_id = "adafruit-macropad-3x4"
+    let last_state_mtime: Option<i64> = .None
+    let state_gate = PollGate.new(BackoffSchedule.spaced(config.state_reload_interval_ms))
+    let hotplug_gate = PollGate.new(
+        BackoffSchedule.exponential(config.hotplug_base_interval_ms)
+            .max_delay(config.hotplug_max_interval_ms)
+    )
+    let health = ConnectionHealth.new(config.disconnect_error_threshold)
+    let paused_for_gui = false
+
+    reload_daemon_state(store, mut engine, mut layout_id, mut last_state_mtime, true, logger)
+
+    while PlatformNative.daemon_should_stop() == 0 {
+        let now = now_ms()
+        if is_gui_running(config.gui_pid_path) {
+            if !paused_for_gui {
+                logger.log("[daemon] GUI opened — pausing background polling")
+                paused_for_gui = true
+                if std.mem.take(mut active_via) is .Some(c) {
+                    c.close()
+                }
+                health.reset()
+                let rel = engine.set_bindings([], [])
+                for m in rel {
+                    let _ = try { release_evdev_key(mut executor, m)? } catch {
+                        err => logger.log("[daemon] mod release err: ${err.describe()}")
+                    }
+                }
+            }
+            std.sys.Clock.sleep(std.time.millis(250))
+            continue
+        } else if paused_for_gui {
+            logger.log("[daemon] GUI closed — resuming background gesture runner")
+            paused_for_gui = false
+            reload_daemon_state(store, mut engine, mut layout_id, mut last_state_mtime, true, logger)
+            hotplug_gate.reset_immediate()
+        }
+
+        if state_gate.is_due(now) {
+            state_gate.mark_attempt(now)
+            reload_daemon_state(store, mut engine, mut layout_id, mut last_state_mtime, false, logger)
+        }
+
+        if active_via.is_none() {
+            if hotplug_gate.is_due(now) {
+                hotplug_gate.mark_attempt(now)
+                let devices = list_via_hidraw_devices()
+                for dev in devices {
+                    if dev.is_via_raw_hid && dev.accessible {
+                        let res = try {
+                            let valid_path = HidrawPath.try_new(dev.path)?
+                            let transport = ViaTransport.Hidraw {
+                                inner: HidrawTransport.with_timeout(move valid_path, config.hid_timeout_ms)
+                            }
+                            let client = ViaClient.new(move transport)
+                            let info = client.probe(dev.path, dev.name)?
+                            Result<(ViaClient, ViaProbeInfo), ViaError>.Ok((move client, move info))
+                        } catch {
+                            err => Result<(ViaClient, ViaProbeInfo), ViaError>.Err(move err)
+                        }
+                        match move res {
+                            .Ok((client, info)) => {
+                                logger.log("[daemon] connected ${info.product_name} on ${info.path} — VIA v${info.protocol_version}")
+                                active_via = .Some(move client)
+                                health.reset()
+                                hotplug_gate.reset_immediate()
+                                break
+                            }
+                            .Err(err) => {
+                                logger.log("[daemon] probe failed on ${dev.path}: ${err.describe()}")
+                            }
+                        }
+                    }
+                }
+            }
+            std.sys.Clock.sleep(std.time.millis(250))
+            continue
+        }
+
+        let client_opt = std.mem.take(mut active_via)
+        if client_opt is .Some(client) {
+            let layout = layout_by_id(layout_id)
+            let res = try {
+                Result<Vec<(u64, u64)>, ViaError>.Ok(
+                    client.get_switch_matrix_state(layout.matrix_rows, layout.matrix_cols)?
+                )
+            } catch {
+                err => Result<Vec<(u64, u64)>, ViaError>.Err(move err)
+            }
+            match move res {
+                .Ok(active) => {
+                    active_via = .Some(move client)
+                    health.record_success()
+                    if engine.is_active() {
+                        let (triggered, rel_mods) = engine.tick(active, now_ms())
+                        for m in rel_mods {
+                            let _ = try { release_evdev_key(mut executor, m)? } catch {
+                                err => logger.log("[daemon] mod release err: ${err.describe()}")
+                            }
+                        }
+                        let macros = engine.macros.clone()
+                        for trig in move triggered {
+                            let is_hold_first = (trig.kind == GestureKind.Hold || trig.kind == GestureKind.TapHold) && !trig.is_repeat
+                            let lbl = trig.action.label.clone()
+                            if !trig.is_repeat {
+                                logger.log("[daemon] gesture (${trig.row},${trig.col}) ${trig.kind.label()} -> $lbl")
+                            }
+                            let _ = try {
+                                execute_gesture_action(mut executor, trig.action, is_hold_first, macros)?
+                            } catch {
+                                err => logger.log("[daemon] gesture exec failed ($lbl): ${err.describe()}")
+                            }
+                        }
+                    }
+                }
+                .Err(err) => {
+                    if health.record_error(err.is_disconnect()) {
+                        logger.log("[daemon] VIA device lost (${err.describe()}) — switching to auto-reconnect")
+                        client.close()
+                        active_via = .None
+                        health.reset()
+                        let rel = engine.set_bindings([], [])
+                        for m in rel {
+                            let _ = try { release_evdev_key(mut executor, m)? } catch {
+                                err => logger.log("[daemon] mod release err: ${err.describe()}")
+                            }
+                        }
+                        reload_daemon_state(store, mut engine, mut layout_id, mut last_state_mtime, true, logger)
+                        hotplug_gate.reset_after(now_ms())
+                    } else {
+                        active_via = .Some(move client)
+                    }
+                }
+            }
+        }
+
+        let sleep_ms = if engine.is_active() {
+            config.matrix_poll_gesture_ms
+        } else {
+            config.daemon_idle_poll_ms
+        }
+        std.sys.Clock.sleep(std.time.millis(sleep_ms.to_i64()))
+    }
+}
+
+priv fn reload_daemon_state(
+    store: Option<FileWorkspaceStore>,
+    mut engine: HostGestureEngine,
+    mut layout_id: str,
+    mut last_mtime: Option<i64>,
+    force: bool,
+    logger: DiagnosticLogger,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let mtime = match store {
+        .Some(s) => s.modified_ns()
+        .None => Option<i64>.None
+    }
+    if !force && mtime == last_mtime {
+        return
+    }
+    last_mtime = mtime
+    let ws = match store {
+        .Some(s) => {
+            let loaded = try {
+                Result<Option<WorkspaceState>, WorkspaceError>.Ok(s.load()?)
+            } catch {
+                err => Result<Option<WorkspaceState>, WorkspaceError>.Err(move err)
+            }
+            match move loaded {
+                .Ok(.Some(w)) => w
+                .Ok(.None) => WorkspaceState.default()
+                .Err(err) => {
+                    logger.log("[daemon] failed loading state.json (${err.describe()})")
+                    return
+                }
+            }
+        }
+        .None => WorkspaceState.default()
+    }
+    let (lid, bindings, macros) = build_host_bindings_from_workspace(ws)
+    let count = bindings.len()
+    layout_id = move lid
+    let _ = engine.set_bindings(move bindings, move macros)
+    logger.log("[daemon] loaded state.json ($count host-gesture switch(es), layout=$layout_id)")
+}
+
+/// Standalone headless entry point (`thocky-daemon`) supporting `--install-udev` (Linux)
+/// and the zero-dependency background RP2040 gesture daemon (Linux `/dev/uinput`, Windows `SendInput`).
+pub fn main() -> u8 {
+    provide { std.sys.Host, PlatformNative } {
+        let args = std.os.args()
+        for a in args {
+            if a == "--install-udev" {
+                return match install_udev_rules_as_root() {
+                    .Ok(_) => 0u8
+                    .Err(_) => 1u8
+                }
+            }
+        }
+        let (config, config_err) = AppConfig.from_env_or_default()
+        let logger = DiagnosticLogger.from_config(config)
+        if config_err is .Some(err) {
+            logger.log("config warning (${err.describe()}) — using defaults")
+        }
+        run_daemon(config, logger)
+        0u8
+    }
+}

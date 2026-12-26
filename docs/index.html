@@ -1,0 +1,622 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Thocky — Native, Ergonomic VIA &amp; Vial Studio</title>
+  <meta name="description" content="What VIA and Vial should have been. A fast, genuinely ergonomic, native desktop configurator for QMK, VIA, and Vial keyboards & macropads. Zero browser. Zero WebHID." />
+  <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+  <link rel="icon" type="image/png" href="favicon.png" />
+
+  <!-- Open Graph / Social Card -->
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="Thocky — Native, Ergonomic VIA &amp; Vial Studio" />
+  <meta property="og:description" content="VIA without the browser. Vial without the 2009 UI. Native GPU desktop studio & zero-dependency background gesture runner for Windows and Linux." />
+  <meta property="og:image" content="https://codeplue.github.io/thocky/hero-banner.jpg" />
+  <meta property="og:url" content="https://codeplue.github.io/thocky/" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Thocky — Native VIA &amp; Vial Studio" />
+  <meta name="twitter:description" content="VIA without the browser. Vial without the 2009 UI." />
+  <meta name="twitter:image" content="https://codeplue.github.io/thocky/hero-banner.jpg" />
+
+  <style>
+    :root {
+      --bg: #0c0d11;
+      --surface: #14161d;
+      --surface-2: #1b1e28;
+      --border: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.16);
+      --text: #f4f5f8;
+      --muted: #9aa0b2;
+      --coral: #ff6b4a;
+      --amber: #ff9f43;
+      --mint: #38d9a9;
+      --radius: 16px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
+    body {
+      font-family: var(--sans);
+      background:
+        radial-gradient(900px 520px at 15% -8%, rgba(255, 107, 74, 0.12), transparent 60%),
+        radial-gradient(800px 520px at 85% 5%, rgba(56, 217, 169, 0.08), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: inherit; text-decoration: none; }
+
+    .container {
+      width: 100%;
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Header */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      backdrop-filter: blur(14px);
+      background: rgba(12, 13, 17, 0.78);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 68px;
+      gap: 16px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-weight: 800;
+      font-size: 1.15rem;
+      letter-spacing: -0.02em;
+    }
+    .brand img {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+    }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 24px;
+      font-size: 0.94rem;
+      color: var(--muted);
+    }
+    .nav-links a:hover { color: var(--text); }
+    .pill-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 9px 16px;
+      border-radius: 999px;
+      font-weight: 600;
+      font-size: 0.9rem;
+      border: 1px solid var(--border-strong);
+      background: var(--surface-2);
+      color: var(--text);
+      transition: transform 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+    }
+    .pill-btn:hover {
+      border-color: var(--coral);
+      transform: translateY(-1px);
+    }
+    .pill-btn.primary {
+      background: linear-gradient(135deg, var(--coral), var(--amber));
+      color: #111217;
+      border-color: transparent;
+      box-shadow: 0 8px 26px rgba(255, 107, 74, 0.28);
+    }
+    .pill-btn.primary:hover {
+      filter: brightness(1.06);
+      border-color: transparent;
+    }
+
+    /* Hero */
+    .hero {
+      padding: 72px 0 48px;
+      text-align: center;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 14px;
+      border-radius: 999px;
+      font-size: 0.84rem;
+      font-weight: 600;
+      color: #ffd3c7;
+      background: rgba(255, 107, 74, 0.12);
+      border: 1px solid rgba(255, 107, 74, 0.34);
+      margin-bottom: 22px;
+    }
+    .badge .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--mint);
+      box-shadow: 0 0 10px var(--mint);
+    }
+    h1 {
+      font-size: clamp(2.5rem, 6vw, 4.25rem);
+      font-weight: 850;
+      line-height: 1.06;
+      letter-spacing: -0.04em;
+      max-width: 820px;
+      margin: 0 auto 20px;
+    }
+    h1 .grad {
+      background: linear-gradient(125deg, var(--coral), var(--amber) 55%, var(--mint));
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+    .subtitle {
+      font-size: clamp(1.06rem, 2.2vw, 1.28rem);
+      color: var(--muted);
+      max-width: 680px;
+      margin: 0 auto 34px;
+    }
+    .hero-actions {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 12px;
+      margin-bottom: 42px;
+    }
+
+    /* Install Box */
+    .install-card {
+      max-width: 760px;
+      margin: 0 auto 52px;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius);
+      overflow: hidden;
+      text-align: left;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+    }
+    .install-tabs {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--border);
+      padding: 8px 12px;
+      background: rgba(255, 255, 255, 0.02);
+      gap: 8px;
+    }
+    .tab-group { display: flex; gap: 6px; }
+    .tab-btn {
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--muted);
+      padding: 6px 14px;
+      border-radius: 9px;
+      font-weight: 600;
+      font-size: 0.88rem;
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      background: var(--surface-2);
+      border-color: var(--border-strong);
+      color: var(--text);
+    }
+    .ver-pill {
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      color: var(--mint);
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(56, 217, 169, 0.1);
+      border: 1px solid rgba(56, 217, 169, 0.28);
+    }
+    .cmd-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 18px 18px;
+      font-family: var(--mono);
+      font-size: 0.88rem;
+      color: #e9ecf5;
+      overflow-x: auto;
+    }
+    .cmd-row code { white-space: nowrap; }
+    .copy-btn {
+      flex-shrink: 0;
+      background: var(--surface-2);
+      border: 1px solid var(--border-strong);
+      color: var(--text);
+      padding: 7px 13px;
+      border-radius: 8px;
+      font-weight: 600;
+      font-size: 0.82rem;
+      cursor: pointer;
+    }
+    .copy-btn:hover { border-color: var(--coral); }
+    .install-foot {
+      padding: 10px 18px 14px;
+      border-top: 1px solid var(--border);
+      font-size: 0.84rem;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .install-foot a { color: var(--amber); font-weight: 600; }
+    .install-foot a:hover { text-decoration: underline; }
+
+    /* Hero Graphic */
+    .hero-visual {
+      position: relative;
+      border-radius: 22px;
+      overflow: hidden;
+      border: 1px solid var(--border-strong);
+      box-shadow: 0 36px 90px rgba(0, 0, 0, 0.65);
+      background: #101218;
+    }
+    .hero-visual img {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+    .hero-caption {
+      position: absolute;
+      left: 26px;
+      bottom: 24px;
+      max-width: 390px;
+      text-align: left;
+      padding: 16px 20px;
+      border-radius: 14px;
+      background: rgba(12, 13, 17, 0.78);
+      backdrop-filter: blur(12px);
+      border: 1px solid var(--border-strong);
+    }
+    .hero-caption strong { display: block; font-size: 1rem; margin-bottom: 4px; }
+    .hero-caption span { font-size: 0.86rem; color: var(--muted); }
+
+    /* Sections */
+    section { padding: 72px 0; }
+    .section-head {
+      text-align: center;
+      max-width: 680px;
+      margin: 0 auto 44px;
+    }
+    .section-head h2 {
+      font-size: clamp(1.8rem, 3.6vw, 2.55rem);
+      font-weight: 800;
+      letter-spacing: -0.03em;
+      margin-bottom: 12px;
+    }
+    .section-head p { color: var(--muted); font-size: 1.04rem; }
+
+    /* Feature Grid */
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 18px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 24px;
+      transition: border-color 0.2s ease, transform 0.2s ease;
+    }
+    .card:hover {
+      border-color: var(--border-strong);
+      transform: translateY(-2px);
+    }
+    .card-icon {
+      width: 40px;
+      height: 40px;
+      border-radius: 10px;
+      display: grid;
+      place-items: center;
+      font-size: 1.2rem;
+      margin-bottom: 14px;
+      background: rgba(255, 107, 74, 0.12);
+      border: 1px solid rgba(255, 107, 74, 0.28);
+    }
+    .card h3 { font-size: 1.08rem; margin-bottom: 8px; }
+    .card p { color: var(--muted); font-size: 0.94rem; }
+
+    /* Comparison Table */
+    .table-wrap {
+      overflow-x: auto;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.94rem;
+    }
+    th, td {
+      padding: 15px 18px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+    }
+    th {
+      background: rgba(255, 255, 255, 0.03);
+      font-weight: 700;
+      color: var(--text);
+    }
+    tr:last-child td { border-bottom: none; }
+    td:first-child { font-weight: 600; color: var(--text); }
+    .yes { color: var(--mint); font-weight: 700; }
+    .no { color: #ff7675; }
+    .mid { color: var(--muted); }
+
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 36px 0 48px;
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+    .foot-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .foot-links { display: flex; gap: 20px; }
+    .foot-links a:hover { color: var(--text); }
+
+    @media (max-width: 700px) {
+      .nav-links { display: none; }
+      .hero-caption { position: static; max-width: none; border-radius: 0; border: none; border-top: 1px solid var(--border); }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="container nav">
+      <a class="brand" href="#">
+        <img src="thocky-icon.png" alt="Thocky icon" />
+        <span>Thocky</span>
+      </a>
+      <nav class="nav-links">
+        <a href="#features">Features</a>
+        <a href="#compare">vs VIA &amp; Vial</a>
+        <a href="#install">Install</a>
+        <a href="https://github.com/CodePlue/thocky/releases">Releases</a>
+      </nav>
+      <a class="pill-btn primary" href="https://github.com/CodePlue/thocky">
+        GitHub ↗
+      </a>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container">
+        <div class="badge">
+          <span class="dot"></span>
+          Native GPU Desktop App · Zero Browser · Windows &amp; Linux
+        </div>
+        <h1>
+          VIA without the browser.<br />
+          <span class="grad">Vial without the 2009 UI.</span>
+        </h1>
+        <p class="subtitle">
+          Thocky is a fast, genuinely ergonomic native desktop studio and background gesture daemon
+          for QMK, VIA, and Vial keyboards &amp; macropads. Plug in over USB HID and remap in milliseconds —
+          no Chrome, no WebHID, no Electron, no Zadig drivers.
+        </p>
+
+        <div class="hero-actions">
+          <a class="pill-btn primary" id="primary-dl" href="https://github.com/CodePlue/thocky/releases/latest">
+            ⬇ Download Latest Release
+          </a>
+          <a class="pill-btn" href="https://github.com/CodePlue/thocky">
+            View Source (MIT)
+          </a>
+        </div>
+
+        <div class="install-card" id="install">
+          <div class="install-tabs">
+            <div class="tab-group">
+              <button class="tab-btn active" data-os="windows">Windows</button>
+              <button class="tab-btn" data-os="linux">Linux</button>
+            </div>
+            <span class="ver-pill" id="release-ver">v0.3.0</span>
+          </div>
+          <div class="cmd-row">
+            <code id="install-cmd">irm https://raw.githubusercontent.com/CodePlue/thocky/main/packaging/install.ps1 | iex</code>
+            <button class="copy-btn" id="copy-cmd">Copy</button>
+          </div>
+          <div class="install-foot">
+            <span id="install-note">Installs to %LOCALAPPDATA%\Programs\Thocky with Start Menu search &amp; Add/Remove Programs — zero UAC.</span>
+            <a id="alt-dl" href="https://github.com/CodePlue/thocky/releases/latest">Download Setup .exe →</a>
+          </div>
+        </div>
+
+        <div class="hero-visual">
+          <picture>
+            <source srcset="hero-banner.webp" type="image/webp" />
+            <img src="hero-banner.jpg" alt="Thocky anodized mechanical macropad studio hero" />
+          </picture>
+          <div class="hero-caption">
+            <strong>Direct-to-metal USB Raw HID</strong>
+            <span>Instant matrix highlighting, live hold-rhythm calibration, and built-in one-click release updates.</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="features">
+      <div class="container">
+        <div class="section-head">
+          <h2>Built for people who actually use their boards</h2>
+          <p>Every sharp edge of web-based and legacy keymap tools sanded down to effortless ergonomics.</p>
+        </div>
+        <div class="grid">
+          <div class="card">
+            <div class="card-icon">⚡</div>
+            <h3>True Native GPU Studio</h3>
+            <p>D3D12 + DirectWrite on Windows, Vulkan/wgpu on Linux. Opens instantly, uses minimal RAM, and never asks you to open Chromium for WebHID.</p>
+          </div>
+          <div class="card">
+            <div class="card-icon">🎛️</div>
+            <h3>Tap, Double-Tap &amp; Hold + Rhythm Bar</h3>
+            <p>Assign Tap, Double-Tap, and Hold on any key — even on stock VIA boards via the zero-dependency background daemon — with live <em>Match my press</em> timing calibration.</p>
+          </div>
+          <div class="card">
+            <div class="card-icon">⬇</div>
+            <h3>One-Click Auto-Updates</h3>
+            <p>When a new GitHub Release ships, a subtle download icon lights up right in the top bar. One click downloads, verifies SHA-256, swaps the binary, and relaunches cleanly.</p>
+          </div>
+          <div class="card">
+            <div class="card-icon">🧠</div>
+            <h3>Human-First Ergonomics</h3>
+            <p>Plain-English Key Stories, 1-click Starter Packs, layer-trap guardrails, multi-step Undo/Redo with inline toast undo, named macro slots with live EEPROM budget, and printable SVG keycap legends.</p>
+          </div>
+          <div class="card">
+            <div class="card-icon">🔌</div>
+            <h3>Zero Drivers, Zero Terminal Setup</h3>
+            <p>Native Win32 HID &amp; SendInput on Windows (zero Zadig, zero UAC). Native <code>/dev/hidraw</code> &amp; <code>/dev/uinput</code> on Linux with 1-click graphical udev unlock and universal Vial rules.</p>
+          </div>
+          <div class="card">
+            <div class="card-icon">📦</div>
+            <h3>First-Class OS Citizen</h3>
+            <p>Properly indexed in Windows Start Menu &amp; Settings Apps, and Linux Freedesktop app launchers + AppStream. Stores configs strictly in standard OS directories (AppData / XDG).</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="compare">
+      <div class="container">
+        <div class="section-head">
+          <h2>Why leave the browser behind?</h2>
+          <p>How Thocky stacks up against VIA Web and Vial.</p>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Capability</th>
+                <th>Thocky</th>
+                <th>VIA (usevia.app)</th>
+                <th>Vial</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Works completely offline (no Chrome / WebHID)</td>
+                <td class="yes">✓ Native binary</td>
+                <td class="no">✗ Chromium WebHID only</td>
+                <td class="yes">✓ Native (Qt/Python)</td>
+              </tr>
+              <tr>
+                <td>Modern ergonomic UX, Undo/Redo, Starter Packs</td>
+                <td class="yes">✓ Built in</td>
+                <td class="no">✗ Cramped web UI</td>
+                <td class="mid">~ Basic legacy Qt UI</td>
+              </tr>
+              <tr>
+                <td>Tap / Double-Tap / Hold on ANY VIA board</td>
+                <td class="yes">✓ Onboard + native daemon</td>
+                <td class="no">✗ No</td>
+                <td class="mid">~ Vial firmware only</td>
+              </tr>
+              <tr>
+                <td>1-click in-app auto-update with SHA-256 verify</td>
+                <td class="yes">✓ Top-bar download badge</td>
+                <td class="mid">~ Website changes under you</td>
+                <td class="no">✗ Manual download</td>
+              </tr>
+              <tr>
+                <td>Zero external DLLs / Zero Electron / Zero Python</td>
+                <td class="yes">✓ Single native executable</td>
+                <td class="no">✗ Requires browser</td>
+                <td class="no">✗ Bundled Python + Qt</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container foot-row">
+      <span><strong>Thocky</strong> · Open-source MIT license · Native Blood + C11</span>
+      <div class="foot-links">
+        <a href="https://github.com/CodePlue/thocky">GitHub</a>
+        <a href="https://github.com/CodePlue/thocky/releases">Releases</a>
+        <a href="https://github.com/CodePlue/thocky/issues">Issues</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    const cmds = {
+      windows: {
+        cmd: "irm https://raw.githubusercontent.com/CodePlue/thocky/main/packaging/install.ps1 | iex",
+        note: "Installs to %LOCALAPPDATA%\\Programs\\Thocky with Start Menu search & Add/Remove Programs — zero UAC.",
+        alt: "Download Setup .exe →"
+      },
+      linux: {
+        cmd: "curl -fsSL https://raw.githubusercontent.com/CodePlue/thocky/main/packaging/install.sh | sh",
+        note: "Installs to ~/.local/bin/thocky with Freedesktop .desktop, hicolor icons, and AppStream metadata.",
+        alt: "Download .deb / Linux binary →"
+      }
+    };
+
+    const tabs = document.querySelectorAll(".tab-btn");
+    const cmdEl = document.getElementById("install-cmd");
+    const noteEl = document.getElementById("install-note");
+    const altEl = document.getElementById("alt-dl");
+    const copyBtn = document.getElementById("copy-cmd");
+
+    function setOs(os) {
+      tabs.forEach(t => t.classList.toggle("active", t.dataset.os === os));
+      cmdEl.textContent = cmds[os].cmd;
+      noteEl.textContent = cmds[os].note;
+      altEl.textContent = cmds[os].alt;
+    }
+
+    tabs.forEach(btn => btn.addEventListener("click", () => setOs(btn.dataset.os)));
+    if (navigator.userAgent.includes("Linux") && !navigator.userAgent.includes("Android")) {
+      setOs("linux");
+    }
+
+    copyBtn.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(cmdEl.textContent);
+        copyBtn.textContent = "Copied!";
+        setTimeout(() => { copyBtn.textContent = "Copy"; }, 1800);
+      } catch {}
+    });
+
+    fetch("https://api.github.com/repos/CodePlue/thocky/releases/latest", {
+      headers: { "Accept": "application/vnd.github+json" }
+    })
+      .then(r => r.ok ? r.json() : null)
+      .then(rel => {
+        if (!rel || !rel.tag_name) return;
+        document.getElementById("release-ver").textContent = rel.tag_name;
+        const primary = document.getElementById("primary-dl");
+        primary.textContent = `⬇ Download ${rel.tag_name}`;
+        primary.href = rel.html_url || primary.href;
+      })
+      .catch(() => {});
+  </script>
+</body>
+</html>

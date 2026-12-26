@@ -1,0 +1,1345 @@
+namespace thocky_core
+
+/// Validated tapping term duration in milliseconds (`50..=1000`, default `200`).
+@derive(Copy, Eq)
+pub struct TappingTermMs {
+    pub ms: u16
+}
+
+pub const TAPPING_TERM_MIN: u16 = 50u16
+pub const TAPPING_TERM_MAX: u16 = 1000u16
+pub const TAPPING_TERM_DEFAULT: u16 = 200u16
+
+pub fn TappingTermMs.default() -> TappingTermMs {
+    TappingTermMs { ms: TAPPING_TERM_DEFAULT }
+}
+
+pub fn TappingTermMs.try_new(ms: u16) -> TappingTermMs fails { WorkspaceError } {
+    if ms < TAPPING_TERM_MIN || ms > TAPPING_TERM_MAX {
+        fail WorkspaceError.InvalidTappingTerm {
+            value: ms
+            min: TAPPING_TERM_MIN
+            max: TAPPING_TERM_MAX
+        }
+    }
+    TappingTermMs { ms }
+}
+
+pub fn TappingTermMs.clamped(ms: u16) -> TappingTermMs {
+    if ms < TAPPING_TERM_MIN {
+        TappingTermMs { ms: TAPPING_TERM_MIN }
+    } else if ms > TAPPING_TERM_MAX {
+        TappingTermMs { ms: TAPPING_TERM_MAX }
+    } else {
+        TappingTermMs { ms }
+    }
+}
+
+pub fn TappingTermMs.from_vial_wire(ms: u16) -> TappingTermMs {
+    if ms == 0u16 {
+        TappingTermMs.default()
+    } else {
+        TappingTermMs.clamped(ms)
+    }
+}
+
+pub fn TappingTermMs.adjust(t: TappingTermMs, delta: i32) -> TappingTermMs {
+    let raw = t.ms.to_i32() + delta
+    let lo = TAPPING_TERM_MIN.to_i32()
+    let hi = TAPPING_TERM_MAX.to_i32()
+    let clamped = if raw < lo { lo } else if raw > hi { hi } else { raw }
+    TappingTermMs { ms: clamped.to_u16() }
+}
+
+pub fn TappingTermMs.as_u16(t: TappingTermMs) -> u16 {
+    t.ms
+}
+
+pub fn TappingTermMs.as_u64(t: TappingTermMs) -> u64 {
+    t.ms.to_u64()
+}
+
+@derive(Eq)
+pub struct MouseData {
+    pub buttons: Option<str> = .None
+    pub x: Option<i32> = .None
+    pub y: Option<i32> = .None
+    pub wheel: Option<i32> = .None
+}
+
+@derive(Eq)
+pub enum MacroStep {
+    Key { pub code: str }
+    Release { pub code: str }
+    Tap { pub code: str }
+    Text { pub value: str }
+    Delay { pub ms: u32 }
+    Media { pub code: str }
+    Mouse { pub data: MouseData }
+    Raw { pub code: str }
+}
+
+pub fn clone_steps(steps: Vec<MacroStep>) -> Vec<MacroStep> {
+    steps.clone()
+}
+
+pub fn MacroStep.tag(s: MacroStep) -> str {
+    match s {
+        .Key { .. } => "hold"
+        .Release { .. } => "up"
+        .Tap { .. } => "tap"
+        .Text { .. } => "text"
+        .Delay { .. } => "delay"
+        .Media { .. } => "media"
+        .Mouse { .. } => "mouse"
+        .Raw { .. } => "raw"
+    }
+}
+
+pub fn MacroStep.describe(s: MacroStep) -> str {
+    match s {
+        .Key { code } => "Down $code"
+        .Release { code } => "Up $code"
+        .Tap { code } => "Tap $code"
+        .Text { value } => "Type \"${escape_display(value)}\""
+        .Delay { ms } => "Wait $ms ms"
+        .Media { code } => "Media $code"
+        .Mouse { data } => {
+            let parts: Vec<str> = []
+            if data.buttons is .Some(b) { parts.push(b.clone()) }
+            if data.x is .Some(x) { parts.push("x=$x") }
+            if data.y is .Some(y) { parts.push("y=$y") }
+            if data.wheel is .Some(w) { parts.push("wheel=$w") }
+            let joined = std.text.join(parts, ", ")
+            "Mouse($joined)"
+        }
+        .Raw { code } => code.clone()
+    }
+}
+
+priv fn escape_display(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t").replace("\"", "\\\"")
+}
+
+@derive(Copy, Eq)
+pub enum GestureKind {
+    Tap
+    DoubleTap
+    Hold
+    TapHold
+}
+
+pub fn GestureKind.all() -> [GestureKind; 4] {
+    [GestureKind.Tap, GestureKind.DoubleTap, GestureKind.Hold, GestureKind.TapHold]
+}
+
+pub fn GestureKind.label(g: GestureKind) -> str {
+    match g {
+        .Tap => "Tap"
+        .DoubleTap => "Double Tap"
+        .Hold => "Hold"
+        .TapHold => "Tap + Hold"
+    }
+}
+
+pub fn GestureKind.badge(g: GestureKind) -> str {
+    match g {
+        .Tap => "1×"
+        .DoubleTap => "2×"
+        .Hold => "Hold"
+        .TapHold => "1+H"
+    }
+}
+
+@derive(Eq)
+pub struct GestureAction {
+    pub label: str
+    pub qmk_code: u16
+    pub steps: Vec<MacroStep>
+}
+
+pub fn GestureAction.empty() -> GestureAction {
+    GestureAction {
+        label: ""
+        qmk_code: 0u16
+        steps: []
+    }
+}
+
+pub fn GestureAction.new(label: str, qmk_code: u16, move steps: Vec<MacroStep>) -> GestureAction {
+    GestureAction {
+        label: label.clone()
+        qmk_code
+        steps: move steps
+    }
+}
+
+pub fn GestureAction.is_empty(a: GestureAction) -> bool {
+    a.qmk_code == 0u16 && a.steps.is_empty()
+}
+
+pub fn GestureAction.macro_slot(a: GestureAction) -> Option<u64> {
+    if a.qmk_code >= 0x7700u16 && a.qmk_code <= 0x770Fu16 {
+        .Some((a.qmk_code - 0x7700u16).to_u64())
+    } else {
+        .None
+    }
+}
+
+@derive(Copy, Eq)
+pub enum AppGestureMode {
+    KeepTap
+    AppOnly
+}
+
+@derive(Eq)
+pub struct KeyEntry {
+    pub app_mode: Option<AppGestureMode> = .None
+    pub label: str = ""
+    pub tap: GestureAction
+    pub double_tap: Option<GestureAction> = .None
+    pub hold: Option<GestureAction> = .None
+    pub tap_hold: Option<GestureAction> = .None
+    pub term_ms: TappingTermMs = TappingTermMs { ms: 200u16 }
+    pub td_slot: Option<u8> = .None
+}
+
+pub fn KeyEntry.empty() -> KeyEntry {
+    KeyEntry {
+        app_mode: .None
+        label: ""
+        tap: GestureAction.empty()
+        double_tap: .None
+        hold: .None
+        tap_hold: .None
+        term_ms: TappingTermMs.default()
+        td_slot: .None
+    }
+}
+
+pub fn KeyEntry.simple(label: str, qmk_code: u16, move steps: Vec<MacroStep>) -> KeyEntry {
+    KeyEntry {
+        app_mode: .None
+        label: label.clone()
+        tap: GestureAction.new(label, qmk_code, move steps)
+        double_tap: .None
+        hold: .None
+        tap_hold: .None
+        term_ms: TappingTermMs.default()
+        td_slot: .None
+    }
+}
+
+pub fn KeyEntry.gesture_cloned(e: KeyEntry, kind: GestureKind) -> Option<GestureAction> {
+    match kind {
+        .Tap => if e.tap.is_empty() { .None } else { .Some(e.tap.clone()) }
+        .DoubleTap => match e.double_tap {
+            .Some(g) => if g.is_empty() { .None } else { .Some(g.clone()) }
+            .None => .None
+        }
+        .Hold => match e.hold {
+            .Some(g) => if g.is_empty() { .None } else { .Some(g.clone()) }
+            .None => .None
+        }
+        .TapHold => match e.tap_hold {
+            .Some(g) => if g.is_empty() { .None } else { .Some(g.clone()) }
+            .None => .None
+        }
+    }
+}
+
+pub fn KeyEntry.has_gesture(e: KeyEntry, kind: GestureKind) -> bool {
+    match kind {
+        .Tap => !e.tap.is_empty()
+        .DoubleTap => match e.double_tap {
+            .Some(g) => !g.is_empty()
+            .None => false
+        }
+        .Hold => match e.hold {
+            .Some(g) => !g.is_empty()
+            .None => false
+        }
+        .TapHold => match e.tap_hold {
+            .Some(g) => !g.is_empty()
+            .None => false
+        }
+    }
+}
+
+pub fn KeyEntry.set_gesture(mut e: KeyEntry, kind: GestureKind, move action: GestureAction) {
+    let empty = action.is_empty()
+    match kind {
+        .Tap => {
+            if !action.label.is_empty() {
+                e.label = action.label.clone()
+            } else if empty {
+                e.label = ""
+            }
+            e.tap = move action
+        }
+        .DoubleTap => {
+            e.double_tap = if empty { .None } else { .Some(move action) }
+        }
+        .Hold => {
+            e.hold = if empty { .None } else { .Some(move action) }
+        }
+        .TapHold => {
+            e.tap_hold = if empty { .None } else { .Some(move action) }
+        }
+    }
+}
+
+pub fn KeyEntry.clear_gesture(mut e: KeyEntry, kind: GestureKind) {
+    e.set_gesture(kind, GestureAction.empty())
+}
+
+pub fn KeyEntry.has_extra_gestures(e: KeyEntry) -> bool {
+    e.has_gesture(.DoubleTap) || e.has_gesture(.Hold) || e.has_gesture(.TapHold)
+}
+
+pub fn KeyEntry.gesture_badges(e: KeyEntry) -> Vec<str> {
+    let out: Vec<str> = []
+    if e.has_gesture(.DoubleTap) { out.push("2×") }
+    if e.has_gesture(.Hold) { out.push("Hold") }
+    if e.has_gesture(.TapHold) { out.push("1+H") }
+    out
+}
+
+pub fn KeyEntry.display_label(e: KeyEntry) -> str {
+    if !e.label.is_empty() {
+        e.label.clone()
+    } else if !e.tap.label.is_empty() {
+        e.tap.label.clone()
+    } else {
+        "—"
+    }
+}
+
+@derive(Eq)
+pub struct EncoderBindings {
+    pub cw: KeyEntry
+    pub ccw: KeyEntry
+    pub press: KeyEntry
+}
+
+pub fn EncoderBindings.default() -> EncoderBindings {
+    EncoderBindings {
+        cw: KeyEntry.simple("Vol +", 0x00A9u16, [MacroStep.Media { code: "VOLUME_INCREMENT" }])
+        ccw: KeyEntry.simple("Vol -", 0x00AAu16, [MacroStep.Media { code: "VOLUME_DECREMENT" }])
+        press: KeyEntry.simple("Mute", 0x00A8u16, [MacroStep.Media { code: "MUTE" }])
+    }
+}
+
+@derive(Eq)
+pub struct Layer {
+    pub id: str
+    pub filename: str
+    pub name: str
+    pub keys: Vec<KeyEntry>
+    pub encoder: EncoderBindings
+}
+
+@derive(Eq)
+pub struct ViaMacroSlot {
+    pub id: u64
+    pub name: str = ""
+    pub steps: Vec<MacroStep>
+}
+
+pub fn ViaMacroSlot.display_name(m: ViaMacroSlot) -> str {
+    let trimmed = m.name.trim()
+    if trimmed.is_empty() {
+        "M${m.id}"
+    } else {
+        "M${m.id} · $trimmed"
+    }
+}
+
+pub fn clone_via_macros(slots: Vec<ViaMacroSlot>) -> Vec<ViaMacroSlot> {
+    slots.clone()
+}
+
+@derive(Copy, Eq)
+pub enum SelectedTarget {
+    Key { pub index: u64 }
+    EncoderCw
+    EncoderCcw
+    EncoderPress
+}
+
+pub struct HardwareLayout {
+    pub id: str
+    pub name: str
+    pub short_name: str
+    pub rows: u64
+    pub cols: u64
+    pub matrix_rows: u64
+    pub matrix_cols: u64
+    pub key_row_offset: u64
+    pub encoder_press_matrix: Option<(u64, u64)>
+    pub pin_labels: Vec<str>
+    pub encoder_pin_label: Option<str>
+    pub has_encoder: bool
+    pub has_oled: bool
+}
+
+pub fn hardware_layouts() -> Vec<HardwareLayout> {
+    [
+        HardwareLayout {
+            id: "adafruit-macropad-3x4"
+            name: "Adafruit MacroPad (3×4)"
+            short_name: "MacroPad 3×4"
+            rows: 4
+            cols: 3
+            matrix_rows: 5
+            matrix_cols: 3
+            key_row_offset: 1
+            encoder_press_matrix: .Some((0, 2))
+            pin_labels: ["GP1", "GP2", "GP3", "GP4", "GP5", "GP6", "GP7", "GP8", "GP9", "GP10", "GP11", "GP12"]
+            encoder_pin_label: .Some("GP0")
+            has_encoder: true
+            has_oled: true
+        },
+        HardwareLayout {
+            id: "xiao-3x3"
+            name: "Seeed XIAO RP2040 (3×3)"
+            short_name: "XIAO 3×3"
+            rows: 3
+            cols: 3
+            matrix_rows: 3
+            matrix_cols: 3
+            key_row_offset: 0
+            encoder_press_matrix: .None
+            pin_labels: []
+            encoder_pin_label: .None
+            has_encoder: true
+            has_oled: true
+        },
+        HardwareLayout {
+            id: "xiao-2x3"
+            name: "Seeed XIAO Compact (2×3)"
+            short_name: "XIAO 2×3"
+            rows: 2
+            cols: 3
+            matrix_rows: 2
+            matrix_cols: 3
+            key_row_offset: 0
+            encoder_press_matrix: .None
+            pin_labels: []
+            encoder_pin_label: .None
+            has_encoder: true
+            has_oled: false
+        },
+        HardwareLayout {
+            id: "xiao-2x2"
+            name: "Seeed XIAO Mini (2×2)"
+            short_name: "XIAO 2×2"
+            rows: 2
+            cols: 2
+            matrix_rows: 2
+            matrix_cols: 2
+            key_row_offset: 0
+            encoder_press_matrix: .None
+            pin_labels: []
+            encoder_pin_label: .None
+            has_encoder: false
+            has_oled: false
+        },
+    ]
+}
+
+pub fn layout_by_id(id: str) -> HardwareLayout {
+    let all = hardware_layouts()
+    for l in move all {
+        if l.id == id {
+            return l
+        }
+    }
+    hardware_layouts()[0].clone()
+}
+
+/// Auto-detect the best default hardware layout from a connected USB VID/PID and product name.
+pub fn suggest_layout_for_device(vid: u16, pid: u16, product_name: str) -> Option<str> {
+    let lower = std.text.lower(product_name)
+    if (vid == 0x239Au16 && (pid == 0x0108u16 || pid == 0x0107u16 || pid == 0x8108u16))
+        || lower.contains("macropad")
+    {
+        return .Some("adafruit-macropad-3x4")
+    }
+    if vid == 0x2886u16 || lower.contains("xiao") {
+        if lower.contains("2x2") {
+            return .Some("xiao-2x2")
+        }
+        if lower.contains("2x3") {
+            return .Some("xiao-2x3")
+        }
+        return .Some("xiao-3x3")
+    }
+    .None
+}
+
+pub struct WorkspaceState {
+    pub layout_id: str
+    pub active_layer_idx: u64
+    pub selected_target: SelectedTarget
+    pub single_button_mode: bool
+    pub dock_auto_hide: bool
+    pub show_advanced_labels: bool
+    pub pinned_target: Option<SelectedTarget>
+    pub layers: Vec<Layer>
+    pub via_macros: Vec<ViaMacroSlot>
+}
+
+pub fn WorkspaceState.default() -> WorkspaceState {
+    WorkspaceState {
+        layout_id: "adafruit-macropad-3x4"
+        active_layer_idx: 0
+        selected_target: SelectedTarget.Key { index: 0 }
+        single_button_mode: true
+        dock_auto_hide: false
+        show_advanced_labels: false
+        pinned_target: .None
+        layers: default_layers()
+        via_macros: default_via_macros()
+    }
+}
+
+pub fn WorkspaceState.layout(w: WorkspaceState) -> HardwareLayout {
+    layout_by_id(w.layout_id)
+}
+
+pub fn WorkspaceState.clamped_layer_idx(w: WorkspaceState) -> u64 {
+    if w.layers.is_empty() {
+        0
+    } else if w.active_layer_idx >= w.layers.len() {
+        w.layers.len() - 1
+    } else {
+        w.active_layer_idx
+    }
+}
+
+pub fn WorkspaceState.selected_entry_cloned(w: WorkspaceState) -> KeyEntry {
+    if w.layers.is_empty() {
+        return KeyEntry.empty()
+    }
+    let idx = w.clamped_layer_idx()
+    match w.layers.get_view(idx) {
+        .None => KeyEntry.empty()
+        .Some(l) => match w.selected_target {
+            .Key { index } => {
+                if index < l.keys.len() {
+                    l.keys[index].clone()
+                } else if !l.keys.is_empty() {
+                    l.keys[0].clone()
+                } else {
+                    KeyEntry.empty()
+                }
+            }
+            .EncoderCw => l.encoder.cw.clone()
+            .EncoderCcw => l.encoder.ccw.clone()
+            .EncoderPress => l.encoder.press.clone()
+        }
+    }
+}
+
+pub fn WorkspaceState.set_selected_entry(mut w: WorkspaceState, move entry: KeyEntry) {
+    if w.layers.is_empty() {
+        return
+    }
+    let idx = w.clamped_layer_idx()
+    let target = w.selected_target
+    w.set_entry_at(idx, target, move entry)
+}
+
+pub fn WorkspaceState.set_entry_at(
+    mut w: WorkspaceState,
+    layer_idx: u64,
+    target: SelectedTarget,
+    move entry: KeyEntry,
+) {
+    if layer_idx >= w.layers.len() {
+        return
+    }
+    let layer = w.layers[layer_idx].clone()
+    match target {
+        .Key { index } => {
+            while layer.keys.len() <= index {
+                layer.keys.push(KeyEntry.empty())
+            }
+            let _old = try { std.Vec.replace(mut layer.keys, index, move entry)? } catch { std.NotFound {} => KeyEntry.empty() }
+        }
+        .EncoderCw => { layer.encoder.cw = move entry }
+        .EncoderCcw => { layer.encoder.ccw = move entry }
+        .EncoderPress => { layer.encoder.press = move entry }
+    }
+    let _old_layer = try { std.Vec.replace(mut w.layers, layer_idx, move layer)? } catch { std.NotFound {} => Layer { id: "", filename: "", name: "", keys: [], encoder: EncoderBindings.default() } }
+}
+
+/// Allocate the lowest unused Vial Tap Dance slot `0..max_slots`.
+pub fn WorkspaceState.allocate_td_slot(w: WorkspaceState, max_slots: u8) -> Option<u8> {
+    let used: Vec<bool> = []
+    let i: u64 = 0
+    while i < max_slots.to_u64() {
+        used.push(false)
+        i += 1
+    }
+    for layer in w.layers {
+        for k in layer.keys {
+            if k.td_slot is .Some(s) {
+                let si = s.to_u64()
+                if si < used.len() {
+                    used[si] = true
+                }
+            }
+        }
+        if layer.encoder.press.td_slot is .Some(s) {
+            let si = s.to_u64()
+            if si < used.len() {
+                used[si] = true
+            }
+        }
+    }
+    let j: u64 = 0
+    while j < used.len() {
+        if !used[j] {
+            return .Some(j.to_u8())
+        }
+        j += 1
+    }
+    .None
+}
+
+// ── Default Layers & Macros ─────────────────────────────────────────────
+
+pub fn default_layers() -> Vec<Layer> {
+    let copy_key = KeyEntry.simple("Copy", 0x0106u16, [MacroStep.Key { code: "CONTROL" }, MacroStep.Key { code: "C" }])
+    copy_key.double_tap = .Some(GestureAction.new("Cut", 0x011Bu16, [MacroStep.Key { code: "CONTROL" }, MacroStep.Key { code: "X" }]))
+    copy_key.hold = .Some(GestureAction.new("Sel All", 0x0104u16, [MacroStep.Key { code: "CONTROL" }, MacroStep.Key { code: "A" }]))
+
+    let paste_key = KeyEntry.simple("Paste", 0x0119u16, [MacroStep.Key { code: "CONTROL" }, MacroStep.Key { code: "V" }])
+    paste_key.double_tap = .Some(GestureAction.new("Macro 0", 0x7700u16, []))
+
+    [
+        Layer {
+            id: "layer-0"
+            filename: "00_productivity.py"
+            name: "Dev & Browser"
+            encoder: EncoderBindings.default()
+            keys: [
+                KeyEntry.simple("< Back", 0x0450u16, [MacroStep.Key { code: "ALT" }, MacroStep.Key { code: "LEFT_ARROW" }]),
+                KeyEntry.simple("Fwd >", 0x044Fu16, [MacroStep.Key { code: "ALT" }, MacroStep.Key { code: "RIGHT_ARROW" }]),
+                KeyEntry.simple("New Tab", 0x0117u16, [MacroStep.Key { code: "CONTROL" }, MacroStep.Key { code: "T" }]),
+                move copy_key,
+                move paste_key,
+                KeyEntry.simple("Undo", 0x011Du16, [MacroStep.Key { code: "CONTROL" }, MacroStep.Key { code: "Z" }]),
+                KeyEntry.simple("Cmd Pal", 0x0313u16, [MacroStep.Key { code: "CONTROL" }, MacroStep.Key { code: "SHIFT" }, MacroStep.Key { code: "P" }]),
+                KeyEntry.simple("Term", 0x0135u16, [MacroStep.Key { code: "CONTROL" }, MacroStep.Key { code: "GRAVE_ACCENT" }]),
+                KeyEntry.simple("Save", 0x0116u16, [MacroStep.Key { code: "CONTROL" }, MacroStep.Key { code: "S" }]),
+                KeyEntry.simple("Mic Mute", 0x0310u16, [MacroStep.Key { code: "CONTROL" }, MacroStep.Key { code: "SHIFT" }, MacroStep.Key { code: "M" }]),
+                KeyEntry.simple("Lock", 0x080Fu16, [MacroStep.Key { code: "GUI" }, MacroStep.Key { code: "L" }]),
+                KeyEntry.simple("Layer 1", 0x5261u16, [MacroStep.Key { code: "F13" }]),
+            ]
+        },
+        Layer {
+            id: "layer-1"
+            filename: "01_media_studio.py"
+            name: "Media & OBS"
+            encoder: EncoderBindings {
+                cw: KeyEntry.simple("Scroll ↑", 0x00D9u16, [MacroStep.Mouse { data: MouseData { wheel: .Some(3) } }])
+                ccw: KeyEntry.simple("Scroll ↓", 0x00DAu16, [MacroStep.Mouse { data: MouseData { wheel: .Some(-3) } }])
+                press: KeyEntry.simple("Play", 0x00AEu16, [MacroStep.Media { code: "PLAY_PAUSE" }])
+            }
+            keys: [
+                KeyEntry.simple("Prev", 0x00ACu16, [MacroStep.Media { code: "SCAN_PREVIOUS_TRACK" }]),
+                KeyEntry.simple("Play", 0x00AEu16, [MacroStep.Media { code: "PLAY_PAUSE" }]),
+                KeyEntry.simple("Next", 0x00ABu16, [MacroStep.Media { code: "SCAN_NEXT_TRACK" }]),
+                KeyEntry.simple("Vol -", 0x00AAu16, [MacroStep.Media { code: "VOLUME_DECREMENT" }]),
+                KeyEntry.simple("Mute", 0x00A8u16, [MacroStep.Media { code: "MUTE" }]),
+                KeyEntry.simple("Vol +", 0x00A9u16, [MacroStep.Media { code: "VOLUME_INCREMENT" }]),
+                KeyEntry.simple("Scene 1", 0x0068u16, [MacroStep.Key { code: "F13" }]),
+                KeyEntry.simple("Scene 2", 0x0069u16, [MacroStep.Key { code: "F14" }]),
+                KeyEntry.simple("Rec", 0x006Au16, [MacroStep.Key { code: "F15" }]),
+                KeyEntry.simple("Bright -", 0x00BEu16, [MacroStep.Media { code: "BRIGHTNESS_DECREMENT" }]),
+                KeyEntry.simple("Bright +", 0x00BDu16, [MacroStep.Media { code: "BRIGHTNESS_INCREMENT" }]),
+                KeyEntry.simple("Base", 0x5200u16, [MacroStep.Key { code: "F16" }]),
+            ]
+        },
+        Layer {
+            id: "layer-2"
+            filename: "02_numpad.py"
+            name: "Numpad"
+            encoder: EncoderBindings {
+                cw: KeyEntry.simple("→", 0x004Fu16, [MacroStep.Key { code: "RIGHT_ARROW" }])
+                ccw: KeyEntry.simple("←", 0x0050u16, [MacroStep.Key { code: "LEFT_ARROW" }])
+                press: KeyEntry.simple("Enter", 0x0028u16, [MacroStep.Key { code: "ENTER" }])
+            }
+            keys: [
+                KeyEntry.simple("7", 0x005Fu16, [MacroStep.Key { code: "KEYPAD_SEVEN" }]),
+                KeyEntry.simple("8", 0x0060u16, [MacroStep.Key { code: "KEYPAD_EIGHT" }]),
+                KeyEntry.simple("9", 0x0061u16, [MacroStep.Key { code: "KEYPAD_NINE" }]),
+                KeyEntry.simple("4", 0x005Cu16, [MacroStep.Key { code: "KEYPAD_FOUR" }]),
+                KeyEntry.simple("5", 0x005Du16, [MacroStep.Key { code: "KEYPAD_FIVE" }]),
+                KeyEntry.simple("6", 0x005Eu16, [MacroStep.Key { code: "KEYPAD_SIX" }]),
+                KeyEntry.simple("1", 0x0059u16, [MacroStep.Key { code: "KEYPAD_ONE" }]),
+                KeyEntry.simple("2", 0x005Au16, [MacroStep.Key { code: "KEYPAD_TWO" }]),
+                KeyEntry.simple("3", 0x005Bu16, [MacroStep.Key { code: "KEYPAD_THREE" }]),
+                KeyEntry.simple("Bksp", 0x002Au16, [MacroStep.Key { code: "BACKSPACE" }]),
+                KeyEntry.simple("0", 0x0062u16, [MacroStep.Key { code: "KEYPAD_ZERO" }]),
+                KeyEntry.simple("Enter", 0x0058u16, [MacroStep.Key { code: "KEYPAD_ENTER" }]),
+            ]
+        },
+    ]
+}
+
+pub fn default_via_macros() -> Vec<ViaMacroSlot> {
+    let slots: Vec<ViaMacroSlot> = [
+        ViaMacroSlot {
+            id: 0
+            name: "Git Status"
+            steps: [MacroStep.Text { value: "git status\n" }]
+        },
+        ViaMacroSlot {
+            id: 1
+            name: "Copy Line"
+            steps: [
+                MacroStep.Tap { code: "HOME" },
+                MacroStep.Key { code: "LEFT_SHIFT" },
+                MacroStep.Tap { code: "END" },
+                MacroStep.Release { code: "LEFT_SHIFT" },
+                MacroStep.Key { code: "LEFT_CONTROL" },
+                MacroStep.Tap { code: "C" },
+                MacroStep.Release { code: "LEFT_CONTROL" },
+            ]
+        },
+        ViaMacroSlot {
+            id: 2
+            name: "TODO Tag"
+            steps: [MacroStep.Text { value: "TODO: " }]
+        },
+    ]
+    while slots.len() < 16 {
+        let id = slots.len()
+        slots.push(ViaMacroSlot { id, steps: [] })
+    }
+    slots
+}
+
+// ── Schema-Compatible JSON Serialization & Deserialization ──────────────
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions {})
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, v: bool) {
+    out.push_str(if v { "true" } else { "false" })
+}
+
+priv fn push_macro_step_json(mut out: std.bytes.Bytes, step: MacroStep) {
+    out.push_byte('{')
+    match step {
+        .Key { code } => {
+            out.push_str("\"type\":\"key\",\"code\":")
+            push_json_str(mut out, code)
+        }
+        .Release { code } => {
+            out.push_str("\"type\":\"release\",\"code\":")
+            push_json_str(mut out, code)
+        }
+        .Tap { code } => {
+            out.push_str("\"type\":\"tap\",\"code\":")
+            push_json_str(mut out, code)
+        }
+        .Text { value } => {
+            out.push_str("\"type\":\"text\",\"value\":")
+            push_json_str(mut out, value)
+        }
+        .Delay { ms } => {
+            out.push_str("\"type\":\"delay\",\"ms\":")
+            out.push_u64(ms.to_u64())
+        }
+        .Media { code } => {
+            out.push_str("\"type\":\"media\",\"code\":")
+            push_json_str(mut out, code)
+        }
+        .Mouse { data } => {
+            out.push_str("\"type\":\"mouse\",\"data\":{")
+            let first = true
+            if data.buttons is .Some(b) {
+                out.push_str("\"buttons\":")
+                push_json_str(mut out, b)
+                first = false
+            }
+            if data.x is .Some(x) {
+                if !first { out.push_byte(',') }
+                out.push_str("\"x\":")
+                out.push_i64(x.to_i64())
+                first = false
+            }
+            if data.y is .Some(y) {
+                if !first { out.push_byte(',') }
+                out.push_str("\"y\":")
+                out.push_i64(y.to_i64())
+                first = false
+            }
+            if data.wheel is .Some(w) {
+                if !first { out.push_byte(',') }
+                out.push_str("\"wheel\":")
+                out.push_i64(w.to_i64())
+            }
+            out.push_byte('}')
+        }
+        .Raw { code } => {
+            out.push_str("\"type\":\"raw\",\"code\":")
+            push_json_str(mut out, code)
+        }
+    }
+    out.push_byte('}')
+}
+
+priv fn push_gesture_action_json(mut out: std.bytes.Bytes, a: GestureAction) {
+    out.push_str("{\"label\":")
+    push_json_str(mut out, a.label)
+    out.push_str(",\"qmkCode\":")
+    out.push_u64(a.qmk_code.to_u64())
+    out.push_str(",\"steps\":[")
+    let first = true
+    for s in a.steps {
+        if !first { out.push_byte(',') }
+        push_macro_step_json(mut out, s)
+        first = false
+    }
+    out.push_str("]}")
+}
+
+priv fn push_key_entry_json(mut out: std.bytes.Bytes, e: KeyEntry) {
+    out.push_str("{\"label\":")
+    push_json_str(mut out, e.label)
+    out.push_str(",\"tap\":")
+    push_gesture_action_json(mut out, e.tap)
+    out.push_str(",\"termMs\":")
+    out.push_u64(e.term_ms.as_u64())
+    if e.double_tap is .Some(g) {
+        out.push_str(",\"doubleTap\":")
+        push_gesture_action_json(mut out, g)
+    }
+    if e.hold is .Some(g) {
+        out.push_str(",\"hold\":")
+        push_gesture_action_json(mut out, g)
+    }
+    if e.tap_hold is .Some(g) {
+        out.push_str(",\"tapHold\":")
+        push_gesture_action_json(mut out, g)
+    }
+    if e.app_mode is .Some(mode) {
+        out.push_str(",\"appGestures\":")
+        match mode {
+            .KeepTap => out.push_str("\"keepTap\"")
+            .AppOnly => out.push_str("\"appOnly\"")
+        }
+    }
+    if e.td_slot is .Some(td) {
+        out.push_str(",\"tdSlot\":")
+        out.push_u64(td.to_u64())
+    }
+    out.push_byte('}')
+}
+
+pub fn key_entry_to_json(e: KeyEntry) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    push_key_entry_json(mut out, e)
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn push_encoder_json(mut out: std.bytes.Bytes, enc: EncoderBindings) {
+    out.push_str("{\"cw\":")
+    push_key_entry_json(mut out, enc.cw)
+    out.push_str(",\"ccw\":")
+    push_key_entry_json(mut out, enc.ccw)
+    out.push_str(",\"press\":")
+    push_key_entry_json(mut out, enc.press)
+    out.push_byte('}')
+}
+
+priv fn push_layer_json(mut out: std.bytes.Bytes, l: Layer) {
+    out.push_str("{\"id\":")
+    push_json_str(mut out, l.id)
+    out.push_str(",\"filename\":")
+    push_json_str(mut out, l.filename)
+    out.push_str(",\"name\":")
+    push_json_str(mut out, l.name)
+    out.push_str(",\"keys\":[")
+    let first = true
+    for k in l.keys {
+        if !first { out.push_byte(',') }
+        push_key_entry_json(mut out, k)
+        first = false
+    }
+    out.push_str("],\"encoder\":")
+    push_encoder_json(mut out, l.encoder)
+    out.push_byte('}')
+}
+
+priv fn push_target_json(mut out: std.bytes.Bytes, t: SelectedTarget) {
+    match t {
+        .Key { index } => {
+            out.push_str("{\"type\":\"key\",\"index\":")
+            out.push_u64(index)
+            out.push_byte('}')
+        }
+        .EncoderCw => out.push_str("{\"type\":\"encoder-cw\"}")
+        .EncoderCcw => out.push_str("{\"type\":\"encoder-ccw\"}")
+        .EncoderPress => out.push_str("{\"type\":\"encoder-press\"}")
+    }
+}
+
+pub fn WorkspaceState.to_json_pretty(w: WorkspaceState) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("{\"app\":\"Thocky\",\"version\":2,\"layoutId\":")
+    push_json_str(mut out, w.layout_id)
+    out.push_str(",\"activeLayerIdx\":")
+    out.push_u64(w.active_layer_idx)
+    out.push_str(",\"selectedTarget\":")
+    push_target_json(mut out, w.selected_target)
+    out.push_str(",\"singleButtonMode\":")
+    push_json_bool(mut out, w.single_button_mode)
+    out.push_str(",\"dockAutoHide\":")
+    push_json_bool(mut out, w.dock_auto_hide)
+    out.push_str(",\"showAdvancedLabels\":")
+    push_json_bool(mut out, w.show_advanced_labels)
+    out.push_str(",\"layers\":[")
+    let first_l = true
+    for l in w.layers {
+        if !first_l { out.push_byte(',') }
+        push_layer_json(mut out, l)
+        first_l = false
+    }
+    out.push_str("],\"viaMacros\":[")
+    let first_m = true
+    for m in w.via_macros {
+        if !first_m { out.push_byte(',') }
+        out.push_str("{\"id\":")
+        out.push_u64(m.id)
+        if !m.name.is_empty() {
+            out.push_str(",\"name\":")
+            push_json_str(mut out, m.name)
+        }
+        out.push_str(",\"steps\":[")
+        let first_s = true
+        for s in m.steps {
+            if !first_s { out.push_byte(',') }
+            push_macro_step_json(mut out, s)
+            first_s = false
+        }
+        out.push_str("]}")
+        first_m = false
+    }
+    out.push_byte(']')
+    if w.pinned_target is .Some(pin) {
+        out.push_str(",\"pinnedTarget\":")
+        push_target_json(mut out, pin)
+    }
+    out.push_byte('}')
+
+    let raw = try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+    try { std.json.format_pretty(raw)? } catch { std.json.Bad { .. } => raw }
+}
+
+priv fn parse_macro_step_cursor(c: std.json.Cursor) -> Option<MacroStep> {
+    let ty = try { c.opt_str("type")? } catch { std.json.Bad { .. } => .None }
+    match ty {
+        .None => .None
+        .Some(t) => {
+            if t == "key" {
+                let code = try { c.str_or("code", "")? } catch { std.json.Bad { .. } => "" }
+                .Some(MacroStep.Key { code })
+            } else if t == "release" {
+                let code = try { c.str_or("code", "")? } catch { std.json.Bad { .. } => "" }
+                .Some(MacroStep.Release { code })
+            } else if t == "tap" {
+                let code = try { c.str_or("code", "")? } catch { std.json.Bad { .. } => "" }
+                .Some(MacroStep.Tap { code })
+            } else if t == "text" {
+                let value = try { c.str_or("value", "")? } catch { std.json.Bad { .. } => "" }
+                .Some(MacroStep.Text { value })
+            } else if t == "delay" {
+                let raw = try { c.u64_or("ms", 100)? } catch { std.json.Bad { .. } => 100 }
+                let clamped = if raw < 1 { 1 } else if raw > 60_000 { 60_000 } else { raw }
+                .Some(MacroStep.Delay { ms: clamped.to_u32() })
+            } else if t == "media" {
+                let code = try { c.str_or("code", "")? } catch { std.json.Bad { .. } => "" }
+                .Some(MacroStep.Media { code })
+            } else if t == "mouse" {
+                let data_cur = try { c.opt_field("data")? } catch { std.json.Bad { .. } => .None }
+                let buttons: Option<str> = .None
+                let mx: Option<i32> = .None
+                let my: Option<i32> = .None
+                let mw: Option<i32> = .None
+                if data_cur is .Some(d) {
+                    buttons = try { d.opt_str("buttons")? } catch { std.json.Bad { .. } => .None }
+                    let ox = try { d.opt_i64("x")? } catch { std.json.Bad { .. } => .None }
+                    if ox is .Some(v) { mx = .Some(v.to_i32()) }
+                    let oy = try { d.opt_i64("y")? } catch { std.json.Bad { .. } => .None }
+                    if oy is .Some(v) { my = .Some(v.to_i32()) }
+                    let ow = try { d.opt_i64("wheel")? } catch { std.json.Bad { .. } => .None }
+                    if ow is .Some(v) { mw = .Some(v.to_i32()) }
+                }
+                .Some(MacroStep.Mouse { data: MouseData { buttons, x: mx, y: my, wheel: mw } })
+            } else {
+                let code = try { c.str_or("code", "")? } catch { std.json.Bad { .. } => "" }
+                .Some(MacroStep.Raw { code })
+            }
+        }
+    }
+}
+
+priv fn parse_steps_array(c: std.json.Cursor, field_name: str) -> Vec<MacroStep> {
+    let steps: Vec<MacroStep> = []
+    let arr_opt = try { c.opt_field(field_name)? } catch { std.json.Bad { .. } => .None }
+    if arr_opt is .Some(arr) {
+        let cur = arr
+        while true {
+            let next_opt = try { cur.next_elem()? } catch { std.json.Bad { .. } => .None }
+            match next_opt {
+                .Some(elem) => {
+                    if parse_macro_step_cursor(elem) is .Some(step) {
+                        steps.push(move step)
+                    }
+                }
+                .None => break
+            }
+        }
+    }
+    steps
+}
+
+priv fn parse_gesture_action_cursor(c: std.json.Cursor) -> GestureAction {
+    let label = try { c.str_or("label", "")? } catch { std.json.Bad { .. } => "" }
+    let code = try { c.u64_or("qmkCode", 0)? } catch { std.json.Bad { .. } => 0 }
+    let steps = parse_steps_array(c, "steps")
+    GestureAction {
+        label: move label
+        qmk_code: code.to_u16()
+        steps: move steps
+    }
+}
+
+priv fn parse_key_entry_cursor(c: std.json.Cursor) -> KeyEntry {
+    let tap_opt = try { c.opt_field("tap")? } catch { std.json.Bad { .. } => .None }
+    let tap = match tap_opt {
+        .Some(t) => parse_gesture_action_cursor(t)
+        .None => parse_gesture_action_cursor(c)
+    }
+    let raw_label = try { c.opt_str("label")? } catch { std.json.Bad { .. } => .None }
+    let label = match raw_label {
+        .Some(s) if !s.is_empty() => s
+        _ => tap.label.clone()
+    }
+    let dt_opt = try { c.opt_field("doubleTap")? } catch { std.json.Bad { .. } => .None }
+    let double_tap = match dt_opt {
+        .Some(v) => {
+            let g = parse_gesture_action_cursor(v)
+            if g.is_empty() { Option<GestureAction>.None } else { Option<GestureAction>.Some(move g) }
+        }
+        .None => Option<GestureAction>.None
+    }
+    let hold_opt = try { c.opt_field("hold")? } catch { std.json.Bad { .. } => .None }
+    let hold = match hold_opt {
+        .Some(v) => {
+            let g = parse_gesture_action_cursor(v)
+            if g.is_empty() { Option<GestureAction>.None } else { Option<GestureAction>.Some(move g) }
+        }
+        .None => Option<GestureAction>.None
+    }
+    let th_opt = try { c.opt_field("tapHold")? } catch { std.json.Bad { .. } => .None }
+    let tap_hold = match th_opt {
+        .Some(v) => {
+            let g = parse_gesture_action_cursor(v)
+            if g.is_empty() { Option<GestureAction>.None } else { Option<GestureAction>.Some(move g) }
+        }
+        .None => Option<GestureAction>.None
+    }
+    let term_raw = try { c.u64_or("termMs", 200)? } catch { std.json.Bad { .. } => 200 }
+    let term_clamped = if term_raw > 65535 { 65535u16 } else { term_raw.to_u16() }
+    let app_str = try { c.opt_str("appGestures")? } catch { std.json.Bad { .. } => .None }
+    let app_mode = match app_str {
+        .Some(s) if s == "keepTap" => Option<AppGestureMode>.Some(.KeepTap)
+        .Some(s) if s == "appOnly" => Option<AppGestureMode>.Some(.AppOnly)
+        _ => Option<AppGestureMode>.None
+    }
+    let td_raw = try { c.opt_u64("tdSlot")? } catch { std.json.Bad { .. } => .None }
+    let td_slot = match td_raw {
+        .Some(n) => Option<u8>.Some(n.to_u8())
+        .None => Option<u8>.None
+    }
+
+    KeyEntry {
+        app_mode
+        label: move label
+        tap: move tap
+        double_tap: move double_tap
+        hold: move hold
+        tap_hold: move tap_hold
+        term_ms: TappingTermMs.clamped(term_clamped)
+        td_slot
+    }
+}
+
+priv fn parse_encoder_cursor(c: std.json.Cursor) -> EncoderBindings {
+    let def = EncoderBindings.default()
+    let cw_opt = try { c.opt_field("cw")? } catch { std.json.Bad { .. } => .None }
+    let ccw_opt = try { c.opt_field("ccw")? } catch { std.json.Bad { .. } => .None }
+    let press_opt = try { c.opt_field("press")? } catch { std.json.Bad { .. } => .None }
+    EncoderBindings {
+        cw: match cw_opt {
+            .Some(v) => parse_key_entry_cursor(v)
+            .None => def.cw
+        }
+        ccw: match ccw_opt {
+            .Some(v) => parse_key_entry_cursor(v)
+            .None => def.ccw
+        }
+        press: match press_opt {
+            .Some(v) => parse_key_entry_cursor(v)
+            .None => def.press
+        }
+    }
+}
+
+priv fn parse_layer_cursor(c: std.json.Cursor, idx: u64) -> Layer {
+    let keys: Vec<KeyEntry> = []
+    let keys_opt = try { c.opt_field("keys")? } catch { std.json.Bad { .. } => .None }
+    if keys_opt is .Some(arr) {
+        let cur = arr
+        while true {
+            let next_opt = try { cur.next_elem()? } catch { std.json.Bad { .. } => .None }
+            match next_opt {
+                .Some(elem) => keys.push(parse_key_entry_cursor(elem))
+                .None => break
+            }
+        }
+    }
+    while keys.len() < 12 {
+        keys.push(KeyEntry.empty())
+    }
+    let id_def = "layer-$idx"
+    let fname_def = if idx < 10 { "0${idx}_layer.py" } else { "${idx}_layer.py" }
+    let name_def = "Layer $idx"
+    let id = try { c.str_or("id", id_def)? } catch { std.json.Bad { .. } => id_def }
+    let filename = try { c.str_or("filename", fname_def)? } catch { std.json.Bad { .. } => fname_def }
+    let name = try { c.str_or("name", name_def)? } catch { std.json.Bad { .. } => name_def }
+    let enc_opt = try { c.opt_field("encoder")? } catch { std.json.Bad { .. } => .None }
+    let encoder = match enc_opt {
+        .Some(ev) => parse_encoder_cursor(ev)
+        .None => EncoderBindings.default()
+    }
+    Layer {
+        id: move id
+        filename: move filename
+        name: move name
+        keys: move keys
+        encoder: move encoder
+    }
+}
+
+priv fn parse_target_cursor(c: std.json.Cursor) -> SelectedTarget {
+    let ty = try { c.str_or("type", "key")? } catch { std.json.Bad { .. } => "key" }
+    if ty == "encoder-cw" {
+        SelectedTarget.EncoderCw
+    } else if ty == "encoder-ccw" {
+        SelectedTarget.EncoderCcw
+    } else if ty == "encoder-press" {
+        SelectedTarget.EncoderPress
+    } else {
+        let idx = try { c.u64_or("index", 0)? } catch { std.json.Bad { .. } => 0 }
+        SelectedTarget.Key { index: idx }
+    }
+}
+
+pub fn WorkspaceState.from_json_str(text: str) -> WorkspaceState fails { WorkspaceError } {
+    let root = std.json.Cursor.new(text)
+    let _kind = try {
+        root.kind()?
+    } catch {
+        err => fail WorkspaceError.InvalidJson {
+            operation: "Workspace.from_json"
+            message: err.format()
+        }
+    }
+    let layers_field = try {
+        root.opt_field("layers")?
+    } catch {
+        err => fail WorkspaceError.InvalidJson {
+            operation: "Workspace.from_json"
+            message: err.format()
+        }
+    }
+    let layers_cur = match layers_field {
+        .Some(c) => c
+        .None => fail WorkspaceError.MissingField {
+            operation: "Workspace.from_json"
+            field: "layers"
+        }
+    }
+    let layers: Vec<Layer> = []
+    let cur = layers_cur
+    let li: u64 = 0
+    while true {
+        let next_opt = try {
+            cur.next_elem()?
+        } catch {
+            err => fail WorkspaceError.InvalidJson {
+                operation: "Workspace.from_json"
+                message: err.format()
+            }
+        }
+        match next_opt {
+            .Some(elem) => {
+                layers.push(parse_layer_cursor(elem, li))
+                li += 1
+            }
+            .None => break
+        }
+    }
+    if layers.is_empty() {
+        fail WorkspaceError.EmptyLayers { operation: "Workspace.from_json" }
+    }
+
+    let active_raw = try { root.u64_or("activeLayerIdx", 0)? } catch { std.json.Bad { .. } => 0 }
+    let active_layer_idx = if active_raw >= layers.len() { layers.len() - 1 } else { active_raw }
+    let layout_id = try { root.str_or("layoutId", "adafruit-macropad-3x4")? } catch { std.json.Bad { .. } => "adafruit-macropad-3x4" }
+    let sel_opt = try { root.opt_field("selectedTarget")? } catch { std.json.Bad { .. } => .None }
+    let selected_target = match sel_opt {
+        .Some(v) => parse_target_cursor(v)
+        .None => SelectedTarget.Key { index: 0 }
+    }
+    let single_button_mode = try { root.bool_or("singleButtonMode", true)? } catch { std.json.Bad { .. } => true }
+    let dock_auto_hide = try { root.bool_or("dockAutoHide", false)? } catch { std.json.Bad { .. } => false }
+    let show_advanced_labels = try { root.bool_or("showAdvancedLabels", false)? } catch { std.json.Bad { .. } => false }
+    let pin_opt = try { root.opt_field("pinnedTarget")? } catch { std.json.Bad { .. } => .None }
+    let pinned_target = match pin_opt {
+        .Some(v) => Option<SelectedTarget>.Some(parse_target_cursor(v))
+        .None => Option<SelectedTarget>.None
+    }
+
+    let macros_opt = try { root.opt_field("viaMacros")? } catch { std.json.Bad { .. } => .None }
+    let via_macros: Vec<ViaMacroSlot> = match macros_opt {
+        .Some(marr) => {
+            let list: Vec<ViaMacroSlot> = []
+            let mc = marr
+            let mi: u64 = 0
+            while true {
+                let next_opt = try { mc.next_elem()? } catch { std.json.Bad { .. } => .None }
+                match next_opt {
+                    .Some(elem) => {
+                        let id = try { elem.u64_or("id", mi)? } catch { std.json.Bad { .. } => mi }
+                        let name = try { elem.str_or("name", "")? } catch { std.json.Bad { .. } => "" }
+                        let steps = parse_steps_array(elem, "steps")
+                        list.push(ViaMacroSlot { id, name: move name, steps: move steps })
+                        mi += 1
+                    }
+                    .None => break
+                }
+            }
+            list
+        }
+        .None => default_via_macros()
+    }
+    while via_macros.len() < 16 {
+        let id = via_macros.len()
+        via_macros.push(ViaMacroSlot { id, steps: [] })
+    }
+
+    WorkspaceState {
+        layout_id: move layout_id
+        active_layer_idx
+        selected_target
+        single_button_mode
+        dock_auto_hide
+        show_advanced_labels
+        pinned_target
+        layers: move layers
+        via_macros: move via_macros
+    }
+}
+
+pub fn WorkspaceState.load_from_path(path: str) -> WorkspaceState needs { std.sys.Fs } fails { WorkspaceError } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail WorkspaceError.Io {
+            operation: "Workspace.read"
+            path: path.clone()
+            message: kind.message()
+        }
+        std.Malformed { at } => fail WorkspaceError.InvalidJson {
+            operation: "Workspace.read"
+            message: "invalid UTF-8 at byte $at"
+        }
+    }
+    WorkspaceState.from_json_str(text)?
+}
+
+/// Atomically persist workspace state via temp file + rename.
+pub fn WorkspaceState.save_to_path(w: WorkspaceState, path: str) needs { std.sys.Fs } fails { WorkspaceError } {
+    if native_path_parent(path) is .Some(parent) {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail WorkspaceError.Io {
+                operation: "Workspace.create_dir"
+                path: parent.clone()
+                message: kind.message()
+            }
+        }
+    }
+    let payload = w.to_json_pretty()
+    let tmp = "${path}.tmp"
+    try {
+        std.sys.Fs.write(tmp, std.bytes.of_str(payload))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail WorkspaceError.Io {
+            operation: "Workspace.write_tmp"
+            path: tmp.clone()
+            message: kind.message()
+        }
+    }
+    try {
+        std.sys.Fs.rename(tmp, path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail WorkspaceError.Io {
+            operation: "Workspace.rename"
+            path: path.clone()
+            message: kind.message()
+        }
+    }
+}
+
+/// Atomic file-backed workspace persistence store.
+pub struct FileWorkspaceStore {
+    pub path: str
+}
+
+pub fn FileWorkspaceStore.new(path: str) -> FileWorkspaceStore {
+    FileWorkspaceStore { path: path.clone() }
+}
+
+pub fn FileWorkspaceStore.load(s: FileWorkspaceStore) -> Option<WorkspaceState> needs { std.sys.Fs } fails { WorkspaceError } {
+    let exists = try { std.sys.Fs.exists(s.path)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return .None
+    }
+    .Some(WorkspaceState.load_from_path(s.path)?)
+}
+
+pub fn FileWorkspaceStore.save(s: FileWorkspaceStore, state: WorkspaceState) needs { std.sys.Fs } fails { WorkspaceError } {
+    state.save_to_path(s.path)?
+}
+
+pub fn FileWorkspaceStore.modified_ns(s: FileWorkspaceStore) -> Option<i64> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(s.path)?
+        .Some(st.modified.ns)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}

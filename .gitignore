@@ -1,0 +1,20 @@
+# Blood build cache & compiled binaries
+/.blood/
+/dist/
+/thocky
+/thocky-daemon
+/*.exe
+/*.old
+/*.o
+/*.res
+/*.deb
+
+# User runtime exports
+/thocky-legend.svg
+/thocky-profile.json
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
